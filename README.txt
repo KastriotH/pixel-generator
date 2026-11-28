@@ -89,7 +89,7 @@ Windows executable build
 4. EXE will be created at:
    dist\RandomPixelGenerator.exe
 
-The build installs NumPy, Numba, llvmlite, PyOpenCL, Pillow, imageio-ffmpeg, ttkbootstrap 2.2.7 and PyInstaller. ttkbootstrap supplies the 30 built-in themes; PyOpenCL supplies the OpenCL Python bindings; Pillow provides GIF encoding, so no additional GIF library is required. GIF palette generation uses a small sample sheet and regenerates frames from per-frame seeds to keep memory use controlled for longer exports.
+The build installs NumPy, Numba, llvmlite, PyOpenCL, Pillow, imageio-ffmpeg, ttkbootstrap 2.2.7, cryptography and PyInstaller. ttkbootstrap supplies the 30 built-in themes; PyOpenCL supplies the OpenCL Python bindings; Pillow provides GIF encoding; cryptography supplies ChaCha20 and AES-256-CTR. GIF palette generation uses a small sample sheet and regenerates frames from internally generated per-frame random values to keep memory use controlled for longer exports.
 Window position settings are stored separately in the user profile (under %APPDATA%\RandomPixelGenerator on Windows); they do not need to be packaged with the EXE. The selected theme is saved separately in theme_preference.json in the same folder.
 This package was prepared in a non-Windows environment. A native Windows
 EXE has not been compiled or tested here.
@@ -171,7 +171,7 @@ Fractal Workspace data is stored under the per-user application directory:
 - Gallery\ contains auto-saved and manually retained PNG/JSON gallery entries.
 - gallery_settings.json stores the gallery auto-save preference.
 
-Workspace tools require no additional third-party dependencies beyond the application requirements. The animation studio and rotating-image export use the shared FFmpeg codec selection. The OpenCL video kernels are embedded in the Python source and are compiled by the installed graphics driver on first use. The regular Export Video button generates fresh random frames (using the selected color depth, pixel size and applied screen effect) when the current source is a random image. When the current source is a fractal, it rotates a snapshot of the current fractal preview. OpenCL performs random frame generation and rotation together when GPU or Automatic selects an available device; CPU mode uses FFmpeg's threaded rotation filter. FFmpeg encodes either H.264/AVC or H.265/HEVC. NVIDIA h264_nvenc/hevc_nvenc is preferred when its runtime probe succeeds, falling back to CPU libx264/libx265 when unavailable. Its rotate filter uses positive angles for visually clockwise rotation (opposite Pillow), and the regression suite checks decoded frame orientation for both directions.
+Workspace tools require no additional third-party dependencies beyond the application requirements. The animation studio and rotating-image export use the shared FFmpeg codec selection. The OpenCL video kernels are embedded in the Python source and are compiled by the installed graphics driver on first use. The regular Export Video button generates fresh random frames (using the selected color depth, pixel size and applied screen effect) when the current source is a random image. When the current source is a fractal, it rotates a snapshot of the current fractal preview. The selected random-number generator creates every source frame; when GPU or Automatic selects an available device and rotation is requested, OpenCL accelerates progressive batch rotation. With 0° rotation there is no GPU operation to perform, so the export reports the CPU path. CPU mode uses FFmpeg's threaded rotation filter. FFmpeg encodes either H.264/AVC or H.265/HEVC. NVIDIA h264_nvenc/hevc_nvenc is preferred when its runtime probe succeeds, falling back to CPU libx264/libx265 when unavailable. Its rotate filter uses positive angles for visually clockwise rotation (opposite Pillow), and the regression suite checks decoded frame orientation for both directions.
 
 Regression tests
 ----------------
@@ -359,3 +359,59 @@ Effects are applied only after pressing Apply Effect; changing the dropdown by
 itself does not alter the current image or exports.
 
 Regression coverage: test_screen_effects.py
+
+RANDOM GENERATOR SELECTOR (2026-11-28)
+--------------------------------------
+A Random generator selector is available in the main window. The selected
+source is used for random pixel images, randomized fractal parameters, random
+MP4 frames, random GIF frames, and batch fractal generation.
+
+User-facing seed controls have been removed for every generator. Each new
+generation or export obtains fresh internal entropy automatically, so the user
+does not need to enter, clear, or manage seeds. Legacy bookmark seed values
+are ignored.
+
+Supported algorithms:
+- PCG64 and PCG64DXSM
+- Mersenne Twister (MT19937)
+- Philox and SFC64
+- Xoshiro256**
+- XORShift128+
+- WELL512a
+- ChaCha20
+- AES-256-CTR
+- OS CSPRNG (SystemRandom)
+
+The first five are NumPy BitGenerators. Xoshiro256**, XORShift128+ and WELL512a
+use Numba-compiled generators. ChaCha20 and AES-256-CTR use the cryptography
+package, which is installed by requirements.txt and build_windows.bat and
+collected into the Windows EXE. OS CSPRNG uses operating-system randomness.
+
+When GPU video rendering is selected, the chosen generator creates the source
+frames and OpenCL accelerates the progressive rotation step. With 0° rotation,
+there is no OpenCL operation to accelerate, so the export reports CPU rendering.
+This keeps the selected algorithm consistent instead of silently substituting
+the OpenCL kernel's own random sequence. GIF and MP4 exports honor the same generator
+selection. Fractal snapshot animation exports use the already-generated
+fractal image, so changing the selector affects the next fractal generation,
+not an existing snapshot.
+
+Regression coverage: test_random_generators.py and test_opencl_video_export.py
+
+Visual hierarchy / cosmetic refresh (2026-11-28)
+------------------------------------------------
+- Added titled sections for Image Generation & Appearance, Main Actions,
+  Screen Effects, Randomness, Animation/Rotation/Export Settings, and Image Preview.
+- Promoted Generate Random Image and Generate Random Fractal with primary
+  accent styles; secondary PNG and video/GIF export actions use restrained
+  styles.
+- Improved outer spacing and padding to make control groups easier to scan.
+- This update changes presentation only; existing controls and commands remain.
+
+UI layout refinement (2026-11-28):
+- Simplified the main action row to the two primary generation actions.
+- Split generation settings and export buttons into separate rows.
+- Screen Effects and Randomness panels now share a row.
+- Animation/rotation/export settings are collapsed by default and can be shown
+  with the dedicated toggle, leaving substantially more room for the preview.
+- Preview area is positioned above the status line and expands to fill space.

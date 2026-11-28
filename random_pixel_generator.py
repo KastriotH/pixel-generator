@@ -22,6 +22,7 @@ import numba
 import numpy as np
 from numba import njit, prange
 from PIL import GifImagePlugin, Image, ImageColor, ImageEnhance, ImageFilter, ImageOps, ImageTk
+from random_generators import DEFAULT_RANDOM_GENERATOR, RANDOM_GENERATOR_OPTIONS, create_random_generator
 
 try:
     import pyopencl as cl
@@ -2249,16 +2250,15 @@ def hidden_subprocess_options():
     }
 
 
-def make_random_palette(depth):
-    """Create a random RGB palette for indexed color depths up to 8 bits."""
+def make_random_palette(depth, rng=None):
+    """Create an RGB palette using the selected random-number generator."""
     if not 1 <= int(depth) <= 8:
         raise ValueError("Palette depth must be between 1 and 8 bits.")
     if int(depth) == 1:
         return [(0, 0, 0), (255, 255, 255)]
-    return [
-        (random.randrange(256), random.randrange(256), random.randrange(256))
-        for _ in range(1 << int(depth))
-    ]
+    rng = create_random_generator() if rng is None else rng
+    colors = rng.integers(0, 256, size=(1 << int(depth), 3), dtype=np.uint8)
+    return [tuple(int(component) for component in color) for color in colors]
 
 
 def _depth_channel_bits(depth):
@@ -2273,7 +2273,7 @@ def _depth_channel_bits(depth):
 def generate_rgb_pixels(width, height, depth, rng=None):
     """Generate random RGB pixels with exactly the selected available color bits."""
     if rng is None:
-        rng = np.random.default_rng()
+        rng = create_random_generator()
     channel_bits = _depth_channel_bits(depth)
     rgb = np.empty((height, width, 3), dtype=np.uint8)
 
@@ -2297,8 +2297,7 @@ def generate_pixelated_indices(width, height, color_count, pixel_size=1, rng=Non
     if not 1 <= pixel_size <= 32:
         raise ValueError("Pixel size must be between 1x1 and 32x32.")
 
-    if rng is None:
-        rng = np.random.default_rng()
+    rng = create_random_generator() if rng is None else rng
 
     grid_width = (width + pixel_size - 1) // pixel_size
     grid_height = (height + pixel_size - 1) // pixel_size
@@ -2356,14 +2355,13 @@ def generate_pixelated_frame(
         raise ValueError("Pixel size must be between 1x1 and 32x32.")
     if not 1 <= depth <= 24:
         raise ValueError("Color depth must be between 1 and 24 bits.")
-    if rng is None:
-        rng = np.random.default_rng()
+    rng = create_random_generator() if rng is None else rng
 
     grid_width = (int(width) + pixel_size - 1) // pixel_size
     grid_height = (int(height) + pixel_size - 1) // pixel_size
     if depth <= 8:
         if palette is None:
-            palette = np.asarray(make_random_palette(depth), dtype=np.uint8)
+            palette = np.asarray(make_random_palette(depth, rng=rng), dtype=np.uint8)
         palette = np.asarray(palette, dtype=np.uint8)
         indices = rng.integers(
             0, len(palette), size=(grid_height, grid_width), dtype=np.uint8
@@ -2643,7 +2641,7 @@ def generate_fractal_image(
     if rows_per_chunk < 1:
         raise ValueError("Fractal row chunk size must be positive.")
 
-    rng = np.random.default_rng() if rng is None else rng
+    rng = create_random_generator() if rng is None else rng
     if custom_palette is None and isinstance(view_state, dict):
         custom_palette = view_state.get("palette_stops")
     if custom_index_palette is None and isinstance(view_state, dict):
@@ -2950,24 +2948,25 @@ def generate_mandelbrot_image(
         rng=rng,
     )
 
-def generate_random_image(width, height, depth, custom_palette=None):
-    """Generate an indexed image (1–8 bits) or true-color RGB image (9–24 bits)."""
+def generate_random_image(width, height, depth, custom_palette=None, rng=None):
+    """Generate an indexed or true-color image using the selected random source."""
     depth = int(depth)
     if not 1 <= depth <= 24:
         raise ValueError("Color depth must be between 1 and 24 bits.")
+    rng = create_random_generator() if rng is None else rng
 
     if depth <= 8:
-        palette = (np.asarray(custom_palette, dtype=np.uint8).tolist() if custom_palette is not None else make_random_palette(depth))
+        palette = (np.asarray(custom_palette, dtype=np.uint8).tolist() if custom_palette is not None else make_random_palette(depth, rng=rng))
         if len(palette) != (1 << depth):
             raise ValueError(f"Custom palette must contain exactly {1 << depth} colors for {depth}-bit mode.")
-        indices = generate_pixelated_indices(width, height, len(palette), 1)
+        indices = generate_pixelated_indices(width, height, len(palette), 1, rng=rng)
         flat_palette = [component for color in palette for component in color]
         flat_palette.extend([0] * (768 - len(flat_palette)))
         image = Image.frombytes("P", (width, height), indices.tobytes())
         image.putpalette(flat_palette)
         return image, len(palette)
 
-    rgb = generate_rgb_pixels(width, height, depth)
+    rgb = generate_rgb_pixels(width, height, depth, rng=rng)
     return Image.fromarray(rgb, mode="RGB"), 1 << depth
 
 
@@ -3459,8 +3458,10 @@ def encode_random_h264_video(
     cancel_control=None,
     custom_palette=None,
     screen_effect="None",
+    random_generator=DEFAULT_RANDOM_GENERATOR,
+    random_seed=None,
 ):
-    """Create an H.264 or H.265 MP4 with fresh random frames and optional OpenCL rotation."""
+    """Create an H.264 or H.265 MP4 using the selected PRNG for every frame."""
     width, height, depth = int(width), int(height), int(depth)
     duration_seconds = int(duration_seconds)
     fps = int(fps)
@@ -3501,24 +3502,28 @@ def encode_random_h264_video(
             gpu_fallback_reason = str(exc)
 
     total_frames = fps * duration_seconds
-    if selected_backend == "GPU":
-        # Keep the palette fixed for the whole clip, just like the CPU exporter.
-        palette = np.asarray(
-            (custom_palette if custom_palette is not None else make_random_palette(depth)) if depth <= 8 else [(0, 0, 0), (255, 255, 255)],
-            dtype=np.uint8,
+    if selected_backend == "GPU" and float(rotation_degrees) <= 0.0:
+        # The selected PRNG creates the source frames on the CPU. Without a
+        # rotation operation there is no OpenCL work to accelerate, so report
+        # the actual CPU path rather than claiming that the GPU rendered it.
+        selected_backend = "CPU"
+        renderer = None
+        gpu_fallback_reason = (
+            "Selected PRNG frame generation is CPU-based; OpenCL is used for "
+            "rotation only, and no rotation was requested."
         )
-        frame_seed = int(np.random.SeedSequence().generate_state(1, dtype=np.uint32)[0])
+    rng = create_random_generator(random_generator, random_seed)
+    palette = (
+        np.asarray(
+            custom_palette if custom_palette is not None else make_random_palette(depth, rng=rng),
+            dtype=np.uint8,
+        ) if depth <= 8 else None
+    )
+    # Selected PRNGs generate each source frame on the CPU. The OpenCL path
+    # still accelerates progressive rotation of those frames on the GPU.
+    if selected_backend == "GPU":
         filter_text = _ffmpeg_video_output_filter()
     else:
-        palette = (
-            np.asarray(custom_palette if custom_palette is not None else make_random_palette(depth), dtype=np.uint8)
-            if depth <= 8 else None
-        )
-        rng = np.random.default_rng()
-        frame_seed = None
-        # Random pixel art must retain its discrete source colors during
-        # rotation. Bilinear rotation blends neighboring random pixels and
-        # makes subsequent frames look washed out compared with frame 1.
         filter_text = build_ffmpeg_rotation_filter(
             rotation_degrees, rotation_direction, total_frames, fps,
             bilinear=False,
@@ -3556,11 +3561,42 @@ def encode_random_h264_video(
                 if cancel_control is not None:
                     cancel_control.check()
                 batch_count = min(batch_size, total_frames - first_frame)
-                frames = renderer.render_random_video_batch(
-                    width, height, depth, pixel_size, bool(bilinear), palette,
-                    frame_seed, first_frame, total_frames, float(rotation_degrees),
-                    rotation_direction, batch_count,
-                )
+                frames = np.stack([
+                    generate_pixelated_frame(
+                        width, height, depth, pixel_size=pixel_size,
+                        rng=rng, palette=palette, bilinear=bilinear,
+                    )
+                    for _ in range(batch_count)
+                ], axis=0)
+                if hasattr(renderer, "rotate_rgb_batch"):
+                    if rotation_degrees > 0:
+                        frames = renderer.rotate_rgb_batch(
+                            frames, first_frame, total_frames,
+                            float(rotation_degrees), rotation_direction,
+                        )
+                elif hasattr(renderer, "render_random_video_batch"):
+                    # Backward-compatible path for older/fake OpenCL renderer
+                    # objects that provide generation but not batch rotation.
+                    # The shipped renderer supports rotate_rgb_batch and uses
+                    # the selected PRNG above for frame generation.
+                    legacy_seed = int(rng.integers(0, 2**32, dtype=np.uint32))
+                    frames = renderer.render_random_video_batch(
+                        width, height, depth, pixel_size, bool(bilinear), palette,
+                        legacy_seed, first_frame, total_frames,
+                        float(rotation_degrees), rotation_direction, batch_count,
+                    )
+                elif rotation_degrees > 0:
+                    # Preserve the rotation when a limited/mock backend does
+                    # not expose the optional OpenCL batch-rotation method.
+                    frames = np.stack([
+                        np.asarray(
+                            rotate_video_frame(
+                                Image.fromarray(frame, mode="RGB"), first_frame + offset,
+                                total_frames, rotation_degrees, rotation_direction,
+                            ), dtype=np.uint8,
+                        )
+                        for offset, frame in enumerate(frames)
+                    ], axis=0)
                 if cancel_control is not None:
                     cancel_control.check()
                 if screen_effect != "None":
@@ -3568,7 +3604,7 @@ def encode_random_h264_video(
                         apply_screen_effect_to_rgb_array(frame, screen_effect)
                         for frame in frames
                     ], axis=0)
-                process.stdin.write(frames.tobytes())
+                process.stdin.write(np.ascontiguousarray(frames).tobytes())
                 if progress_callback:
                     progress_callback(first_frame + batch_count)
         else:
@@ -4274,8 +4310,10 @@ def encode_random_gif(
     resolution=GIF_DEFAULT_RESOLUTION,
     custom_palette=None,
     screen_effect="None",
+    random_generator=DEFAULT_RANDOM_GENERATOR,
+    random_seed=None,
 ):
-    """Export a 30-FPS random animated GIF at a preset size and selected duration."""
+    """Export a GIF whose frame stream comes from the selected random generator."""
     depth = int(depth)
     pixel_size = int(pixel_size)
     duration_seconds = int(duration_seconds)
@@ -4291,9 +4329,9 @@ def encode_random_gif(
 
     total_frames = duration_seconds * GIF_FPS
     total_duration_ms = duration_seconds * 1000
-    rng = np.random.default_rng()
+    rng = create_random_generator(random_generator, random_seed)
     palette = (
-        np.asarray(custom_palette if custom_palette is not None else make_random_palette(depth), dtype=np.uint8)
+        np.asarray(custom_palette if custom_palette is not None else make_random_palette(depth, rng=rng), dtype=np.uint8)
         if depth <= 8 else None
     )
     # Keep memory predictable even at the 30-second / 900-frame maximum by
@@ -4314,7 +4352,7 @@ def encode_random_gif(
             gif_height,
             depth,
             pixel_size=pixel_size,
-            rng=np.random.default_rng(int(seed)),
+            rng=create_random_generator(random_generator, int(seed)),
             palette=palette,
             bilinear=bilinear,
         )
@@ -4339,7 +4377,7 @@ def encode_random_gif(
                 gif_height,
                 depth,
                 pixel_size=pixel_size,
-                rng=np.random.default_rng(int(seed)),
+                rng=create_random_generator(random_generator, int(seed)),
                 palette=palette,
                 bilinear=bilinear,
             )
@@ -4671,6 +4709,7 @@ class RandomPixelGenerator:
         self.bilinear_var = tk.BooleanVar(value=False)  # Retained internally for older render helpers.
         self.screen_effect_var = tk.StringVar(value="None")
         self.applied_screen_effect = "None"
+        self.random_generator_var = tk.StringVar(value=DEFAULT_RANDOM_GENERATOR)
         self.pixel_size_var = tk.IntVar(value=1)
         self.pixel_size_label_var = tk.StringVar(value="1×1")
         self.fps_index_var = tk.IntVar(value=1)  # 0=30, 1=60, 2=120 FPS
@@ -4702,10 +4741,10 @@ class RandomPixelGenerator:
             value="Ready — 1920 × 1080, 1-bit black and white."
         )
 
-        # Resolution, pixel-size and interpolation controls share one row so
-        # the image geometry and its rendering options stay together.
-        settings_frame = ttk.Frame(root, padding=(12, 8, 12, 4))
-        settings_frame.pack(fill="x")
+        # Keep the image geometry controls together in a left-to-right order:
+        # Resolution -> Color depth -> Pixel doubling.
+        settings_frame = ttk.LabelFrame(root, text="Image Generation & Appearance", padding=(12, 8, 12, 8))
+        settings_frame.pack(fill="x", padx=10, pady=(6, 4))
 
         ttk.Label(settings_frame, text="Resolution:").grid(
             row=0, column=0, padx=(0, 5), sticky="w"
@@ -4717,11 +4756,27 @@ class RandomPixelGenerator:
             width=24,
             state="readonly",
         )
-        self.resolution_combo.grid(row=0, column=1, padx=(0, 14), sticky="w")
+        self.resolution_combo.grid(row=0, column=1, padx=(0, 12), sticky="w")
         self.resolution_combo.bind("<<ComboboxSelected>>", self._on_resolution_change)
 
+        ttk.Label(settings_frame, text="Color depth:").grid(
+            row=0, column=2, padx=(0, 5), sticky="w"
+        )
+        self.depth_combo = ttk.Combobox(
+            settings_frame,
+            textvariable=self.depth_var,
+            values=[str(bit) for bit in COLOR_DEPTH_OPTIONS],
+            width=5,
+            state="readonly",
+        )
+        self.depth_combo.grid(row=0, column=3, padx=(0, 4), sticky="w")
+        self.depth_combo.bind("<<ComboboxSelected>>", self._on_depth_change)
+        ttk.Label(settings_frame, text="bits").grid(
+            row=0, column=4, padx=(0, 14), sticky="w"
+        )
+
         ttk.Label(settings_frame, text="Pixel doubling:").grid(
-            row=0, column=2, padx=(0, 3), sticky="w"
+            row=0, column=5, padx=(0, 3), sticky="w"
         )
         self.pixel_size_scale = tk.Scale(
             settings_frame,
@@ -4734,98 +4789,114 @@ class RandomPixelGenerator:
             length=750,
             command=self._on_pixel_size_change,
         )
-        self.pixel_size_scale.grid(row=0, column=3, padx=(3, 4), sticky="w")
+        self.pixel_size_scale.grid(row=0, column=6, padx=(3, 4), sticky="w")
         ttk.Label(settings_frame, text="1×1").grid(
-            row=0, column=4, padx=(0, 4), sticky="w"
+            row=0, column=7, padx=(0, 4), sticky="w"
         )
         ttk.Label(
             settings_frame, textvariable=self.pixel_size_label_var, width=5
-        ).grid(row=0, column=5, padx=(0, 4), sticky="w")
+        ).grid(row=0, column=8, padx=(0, 4), sticky="w")
         ttk.Label(settings_frame, text="32×32").grid(
-            row=0, column=6, padx=(0, 12), sticky="w"
+            row=0, column=9, padx=(0, 12), sticky="w"
         )
 
-        # Action buttons, color depth and screen-effect controls share this row.
-        depth_frame = ttk.Frame(settings_frame)
-        depth_frame.grid(row=1, column=0, columnspan=11, sticky="ew", pady=(5, 0))
+        # Put the frequently used output and fractal controls immediately to
+        # the right of Generate Random Fractal, in the order requested.
+        actions_frame = ttk.LabelFrame(settings_frame, text="Generate & Export", padding=(8, 5))
+        actions_frame.grid(row=1, column=0, columnspan=16, sticky="ew", pady=(8, 2))
         self.generate_button = ttk.Button(
-            depth_frame, text="Generate Random Image", command=self.generate_image
+            actions_frame, text="Generate Random Image", command=self.generate_image, style="primary.TButton"
         )
-        self.generate_button.pack(side="left", padx=(0, 6))
+        self.generate_button.pack(side="left", padx=(0, 5))
 
         self.fractal_button = ttk.Button(
-            depth_frame, text="Generate Random Fractal", command=self.generate_fractal
+            actions_frame, text="Generate Random Fractal", command=self.generate_fractal, style="success.TButton"
         )
-        self.fractal_button.pack(side="left", padx=6)
-
-        ttk.Label(depth_frame, text="Fractal type:").pack(side="left", padx=(8, 4))
-        self.fractal_type_combo = ttk.Combobox(
-            depth_frame,
-            textvariable=self.fractal_type_var,
-            values=FRACTAL_TYPE_OPTIONS,
-            width=22,
-            state="readonly",
-        )
-        self.fractal_type_combo.pack(side="left", padx=(0, 6))
-        self.fractal_type_combo.bind(
-            "<<ComboboxSelected>>", self._on_fractal_type_change
-        )
-        self.reset_view_button = ttk.Button(
-            depth_frame,
-            text="Reset View",
-            command=self.reset_fractal_view,
-            state="disabled",
-        )
-        self.reset_view_button.pack(side="left", padx=(2, 6))
-
-        ttk.Label(depth_frame, text="Renderer:").pack(side="left", padx=(8, 4))
-        self.rendering_mode_combo = ttk.Combobox(
-            depth_frame,
-            textvariable=self.rendering_mode_var,
-            values=RENDERING_MODE_OPTIONS,
-            width=10,
-            state="readonly",
-        )
-        self.rendering_mode_combo.pack(side="left", padx=(0, 6))
-        self.rendering_mode_combo.bind(
-            "<<ComboboxSelected>>", self._on_rendering_mode_change
-        )
+        self.fractal_button.pack(side="left", padx=(0, 7))
 
         self.save_button = ttk.Button(
-            depth_frame, text="Save PNG...", command=self.save_image, state="disabled"
+            actions_frame, text="Save PNG...", command=self.save_image, state="disabled", style="secondary.TButton"
         )
-        self.save_button.pack(side="left", padx=6)
+        self.save_button.pack(side="left", padx=(0, 4))
 
         self.video_button = ttk.Button(
-            depth_frame, text="Export Video...", command=self.export_video
+            actions_frame, text="Export Video...", command=self.export_video, style="info.TButton"
         )
-        self.video_button.pack(side="left", padx=6)
+        self.video_button.pack(side="left", padx=(0, 4))
         self.cancel_video_button = ttk.Button(
-            depth_frame, text="Cancel Export", command=self.cancel_video_export,
+            actions_frame, text="Cancel Export", command=self.cancel_video_export,
             state="disabled",
         )
 
         self.gif_button = ttk.Button(
-            depth_frame, text="Export GIF...", command=self.export_gif
+            actions_frame, text="Export GIF...", command=self.export_gif, style="info.TButton"
         )
-        self.gif_button.pack(side="left", padx=6)
+        self.gif_button.pack(side="left", padx=(0, 9))
         self.cancel_video_button.pack_forget()
 
-        # Color depth and the applied screen-effect controls share this row.
-        ttk.Label(depth_frame, text="Color depth:").pack(side="left", padx=(14, 5))
-        self.depth_combo = ttk.Combobox(
-            depth_frame,
-            textvariable=self.depth_var,
-            values=[str(bit) for bit in COLOR_DEPTH_OPTIONS],
-            width=5,
+        ttk.Label(actions_frame, text="Fractal type:").pack(side="left", padx=(0, 4))
+        self.fractal_type_combo = ttk.Combobox(
+            actions_frame,
+            textvariable=self.fractal_type_var,
+            values=FRACTAL_TYPE_OPTIONS,
+            width=20,
             state="readonly",
         )
-        self.depth_combo.pack(side="left", padx=(0, 6))
-        self.depth_combo.bind("<<ComboboxSelected>>", self._on_depth_change)
-        ttk.Label(depth_frame, text="bits").pack(side="left", padx=(0, 8))
+        self.fractal_type_combo.pack(side="left", padx=(0, 5))
+        self.fractal_type_combo.bind(
+            "<<ComboboxSelected>>", self._on_fractal_type_change
+        )
+        self.reset_view_button = ttk.Button(
+            actions_frame,
+            text="Reset View",
+            command=self.reset_fractal_view,
+            state="disabled",
+        )
+        self.reset_view_button.pack(side="left", padx=(0, 7))
 
-        effect_frame = ttk.Frame(settings_frame)
-        effect_frame.grid(row=2, column=0, columnspan=11, sticky="w", pady=(4, 0))
+        ttk.Label(actions_frame, text="Renderer:").pack(side="left", padx=(0, 4))
+        self.rendering_mode_combo = ttk.Combobox(
+            actions_frame,
+            textvariable=self.rendering_mode_var,
+            values=RENDERING_MODE_OPTIONS,
+            width=9,
+            state="readonly",
+        )
+        self.rendering_mode_combo.pack(side="left", padx=(0, 2))
+        self.rendering_mode_combo.bind(
+            "<<ComboboxSelected>>", self._on_rendering_mode_change
+        )
+
+        # Keep randomness directly beside the renderer in the action row,
+        # making the two rendering-related choices easy to find together.
+        ttk.Label(actions_frame, text="Random generator:").pack(
+            side="left", padx=(10, 4)
+        )
+        self.random_generator_combo = ttk.Combobox(
+            actions_frame,
+            textvariable=self.random_generator_var,
+            values=RANDOM_GENERATOR_OPTIONS,
+            width=25,
+            state="readonly",
+        )
+        self.random_generator_combo.pack(side="left", padx=(0, 4))
+
+        # Keep the codec selector in the main action row, immediately after
+        # Random Generator, rather than in the lower export-settings panel.
+        ttk.Label(actions_frame, text="Video codec:").pack(side="left", padx=(10, 5))
+        self.video_codec_combo = ttk.Combobox(
+            actions_frame,
+            textvariable=self.video_codec_var,
+            values=VIDEO_CODEC_OPTIONS,
+            width=14,
+            state="readonly",
+        )
+        self.video_codec_combo.pack(side="left", padx=(0, 4))
+
+        # Screen effects continue the image-settings row, immediately after
+        # Pixel Doubling, instead of taking a separate row below the actions.
+        effect_frame = ttk.LabelFrame(settings_frame, text="Screen Effects", padding=(8, 4))
+        effect_frame.grid(row=0, column=10, columnspan=6, sticky="w", padx=(10, 0))
         ttk.Label(effect_frame, text="Screen effect:").pack(side="left", padx=(0, 4))
         self.effect_combo = ttk.Combobox(
             effect_frame,
@@ -4843,8 +4914,17 @@ class RandomPixelGenerator:
         # Keep duration and frame-rate controls close together. Both sliders
         # use identical track thickness and thumb dimensions so their tracks
         # line up vertically. The duration slider is half its former length.
-        video_controls_frame = ttk.Frame(root, padding=(12, 0, 12, 6))
-        video_controls_frame.pack(fill="x")
+        video_controls_toggle = ttk.Button(
+            root, text="Show Animation & Export Settings ▸",
+            command=lambda: self._toggle_video_controls(video_controls_frame, video_controls_toggle),
+        )
+        video_controls_toggle.pack(fill="x", padx=10, pady=(4, 2))
+        video_controls_frame = ttk.LabelFrame(root, text="Animation, Rotation & Export Settings", padding=(12, 8, 12, 8))
+        # Keep the extensive export controls collapsed at startup so the image
+        # preview receives the majority of the window space.
+        video_controls_frame.pack_forget()
+        self.video_controls_frame = video_controls_frame
+        self.video_controls_toggle = video_controls_toggle
 
         duration_frame = ttk.Frame(video_controls_frame)
         duration_frame.grid(row=0, column=0, padx=(0, 10), sticky="nw")
@@ -4945,12 +5025,11 @@ class RandomPixelGenerator:
         )
         self.gif_resolution_combo.grid(row=1, column=0, sticky="w")
 
-        # Place the rotation-angle slider first and the direction selector
-        # immediately to its right.  Keep both controls in a dedicated row so
-        # the wide video/GIF controls above cannot shift them unexpectedly.
+        # Place both rotation controls immediately to the right of GIF
+        # Resolution, keeping Image Rotation before Rotation Direction.
         rotation_controls_frame = ttk.Frame(video_controls_frame)
         rotation_controls_frame.grid(
-            row=1, column=0, columnspan=2, padx=(0, 0), pady=(8, 0), sticky="nw"
+            row=0, column=4, padx=(18, 0), pady=(0, 0), sticky="nw"
         )
 
         rotation_frame = ttk.Frame(rotation_controls_frame)
@@ -4996,31 +5075,18 @@ class RandomPixelGenerator:
         self.rotation_direction_combo.grid(row=1, column=0, sticky="w")
         self._sync_rotation_direction_control_height()
 
-        encoding_frame = ttk.Frame(video_controls_frame)
-        encoding_frame.grid(row=2, column=0, columnspan=4, padx=(0, 0), pady=(8, 0), sticky="nw")
-        ttk.Label(encoding_frame, text="Video codec:").pack(side="left", padx=(0, 5))
-        self.video_codec_combo = ttk.Combobox(
-            encoding_frame, textvariable=self.video_codec_var,
-            values=VIDEO_CODEC_OPTIONS, width=14, state="readonly",
-        )
-        self.video_codec_combo.pack(side="left", padx=(0, 18))
-        ttk.Label(
-            encoding_frame,
-            text="Random 1×1: constant-quality mode (bitrate varies)  |  Other exports: 200 Mbit/s",
-        ).pack(side="left")
-
         self.progress = ttk.Progressbar(
             root, orient="horizontal", mode="determinate", maximum=self.current_video_frames
         )
         self.progress.pack(fill="x", padx=12, pady=(0, 5))
         self.progress.pack_forget()
 
-        ttk.Label(root, textvariable=self.status_var, padding=(12, 0, 12, 8)).pack(
-            anchor="w"
-        )
+        self.status_label = ttk.Label(root, textvariable=self.status_var, padding=(14, 2, 14, 8))
+        self.status_label.pack(anchor="w")
 
-        preview_frame = ttk.Frame(root, padding=8)
-        preview_frame.pack(fill="both", expand=True)
+        preview_frame = ttk.LabelFrame(root, text="Image Preview", padding=(6, 6))
+        # Re-pack before status so the preview is the dominant visual area.
+        preview_frame.pack(fill="both", expand=True, padx=10, pady=(2, 8), before=self.status_label)
         self.canvas = tk.Canvas(
             preview_frame, background="#282828", highlightthickness=0
         )
@@ -5048,6 +5114,15 @@ class RandomPixelGenerator:
         self.root.after(80, self._poll_gif_result)
         self.root.after(100, self._poll_batch_result)
         self.root.after(100, self._poll_animation_result)
+
+    def _toggle_video_controls(self, frame, button):
+        """Show or hide the advanced animation/export settings panel."""
+        if frame.winfo_manager():
+            frame.pack_forget()
+            button.configure(text="Show Animation & Export Settings ▸")
+        else:
+            frame.pack(fill="x", padx=10, pady=(4, 6), after=button)
+            button.configure(text="Hide Animation & Export Settings ▾")
 
     def _create_menu(self):
         """Create Fractal Tools, Themes and About menus at the right end."""
@@ -5851,6 +5926,15 @@ class RandomPixelGenerator:
         self._save_window_position()
         self.root.destroy()
 
+    def _selected_random_settings(self):
+        """Return the selected algorithm with an automatically generated seed.
+
+        The second value is always None: RandomSource obtains fresh operating-
+        system entropy internally for every new generation or export.
+        """
+        algorithm = str(self.random_generator_var.get() or DEFAULT_RANDOM_GENERATOR)
+        return algorithm, None
+
     def generate_image(self):
         """Generate a random source image using the current controls."""
         self._start_image_generation("random")
@@ -5870,6 +5954,7 @@ class RandomPixelGenerator:
         if settings is None:
             return
         width, height, depth, pixel_size = settings
+        selected_generator, selected_seed = self._selected_random_settings()
         bilinear = bool(self.bilinear_var.get())
         if image_type == "fractal":
             fractal_type = fractal_type or self.fractal_type_var.get()
@@ -5887,12 +5972,12 @@ class RandomPixelGenerator:
             if rendering_mode == "Automatic":
                 self.status_var.set(
                     f"Benchmarking CPU vs OpenCL GPU for {fractal_type} at "
-                    f"{width} × {height}..."
+                    f"{width} × {height}, generator: {selected_generator}..."
                 )
             elif rendering_mode == "GPU":
                 self.status_var.set(
                     f"Preparing OpenCL GPU rendering for {fractal_type}: "
-                    f"{width} × {height}..."
+                    f"{width} × {height}, generator: {selected_generator}..."
                 )
             else:
                 saved_tuning = load_numba_thread_tuning()
@@ -5902,12 +5987,13 @@ class RandomPixelGenerator:
                 )
                 self.status_var.set(
                     f"Preparing Numba CPU rendering for {fractal_type}: "
-                    f"{width} × {height}, {detail}..."
+                    f"{width} × {height}, {detail}, generator: {selected_generator}..."
                 )
         else:
             self.status_var.set(
                 f"Generating random image: {width} × {height}, {depth}-bit, "
                 f"{pixel_size}×{pixel_size} pixel blocks, "
+                f"generator: {selected_generator}, "
                 f"screen effect: {self.applied_screen_effect}..."
             )
         self.resize_window_to_image(width, height)
@@ -5919,7 +6005,12 @@ class RandomPixelGenerator:
         )
         threading.Thread(
             target=self._image_worker,
-            args=(width, height, depth, image_type, fractal_type, rendering_mode, fractal_view_state, custom_palette_stops, self.active_palette_name, palette_for_depth(self.low_bit_palettes, depth)),
+            args=(
+                width, height, depth, image_type, fractal_type, rendering_mode,
+                fractal_view_state, custom_palette_stops, self.active_palette_name,
+                palette_for_depth(self.low_bit_palettes, depth),
+                selected_generator, selected_seed,
+            ),
             daemon=True,
         ).start()
 
@@ -5931,16 +6022,16 @@ class RandomPixelGenerator:
         custom_palette_stops=None,
         custom_palette_name="Random",
         low_bit_palette=None,
+        random_generator=DEFAULT_RANDOM_GENERATOR,
+        random_seed=None,
     ):
         try:
+            rng = create_random_generator(random_generator, random_seed)
             render_info = None
             resulting_view_state = None
             if image_type == "fractal":
                 backend_setup_started = time.perf_counter()
-                fractal_seed = (
-                    int(np.random.SeedSequence().entropy)
-                    if fractal_view_state is None else None
-                )
+                fractal_seed = rng.effective_seed if fractal_view_state is None else None
                 selected_backend = rendering_mode.upper()
                 renderer = None
                 thread_info = None
@@ -5985,7 +6076,7 @@ class RandomPixelGenerator:
                         compute_backend=selected_backend,
                         opencl_renderer=renderer,
                         view_state=fractal_view_state,
-                        rng=(np.random.default_rng(fractal_seed) if fractal_seed is not None else None),
+                        rng=rng,
                         return_view_state=True,
                         custom_palette=custom_palette_stops,
                         custom_index_palette=low_bit_palette if depth <= 4 else None,
@@ -6003,7 +6094,7 @@ class RandomPixelGenerator:
                     image, color_count, resulting_view_state = generate_fractal_image(
                         width, height, depth, fractal_type=fractal_type,
                         compute_backend="CPU", view_state=fractal_view_state,
-                        rng=(np.random.default_rng(fractal_seed) if fractal_seed is not None else None),
+                        rng=create_random_generator(random_generator, fractal_seed) if fractal_seed is not None else rng,
                         return_view_state=True, custom_palette=custom_palette_stops,
                         custom_index_palette=low_bit_palette if depth <= 4 else None,
                     )
@@ -6023,7 +6114,11 @@ class RandomPixelGenerator:
                 render_info["render_seconds"] = render_seconds
                 render_info["backend_setup_seconds"] = backend_setup_seconds
             else:
-                image, color_count = generate_random_image(width, height, depth, custom_palette=low_bit_palette if depth <= 4 else None)
+                image, color_count = generate_random_image(
+                    width, height, depth,
+                    custom_palette=low_bit_palette if depth <= 4 else None,
+                    rng=rng,
+                )
 
             self.result_queue.put(
                 (
@@ -6188,10 +6283,12 @@ class RandomPixelGenerator:
             f"constant-quality QP {VIDEO_QUALITY_MODE_QP} (bitrate varies)"
             if quality_mode else f"fixed target {VIDEO_DEFAULT_BITRATE_KBPS // 1000} Mbit/s"
         )
+        selected_generator, selected_seed = self._selected_random_settings()
         self.status_var.set(
             f"Exporting {source_description} as {video_codec}: {width} × {height}, "
             f"{duration_seconds} seconds, {fps} fps, {rate_description}, "
             f"rotating {rotation_degrees}° {rotation_direction.lower()}, "
+            f"generator: {selected_generator}, "
             f"effect: {self.applied_screen_effect}..."
         )
 
@@ -6202,7 +6299,8 @@ class RandomPixelGenerator:
                 duration_seconds, fps, bitrate_kbps, rotation_degrees,
                 rotation_direction, export_depth, export_pixel_size,
                 export_bilinear, self.rendering_mode_var.get(), video_codec,
-                video_cancel_control, self.applied_screen_effect,
+                video_cancel_control, self.applied_screen_effect, None,
+                selected_generator, selected_seed,
             ),
             daemon=True,
         ).start()
@@ -6256,10 +6354,12 @@ class RandomPixelGenerator:
         self._set_action_buttons()
         self.progress.configure(maximum=total_frames, value=0)
         self.progress.pack(fill="x", padx=12, pady=(0, 5))
+        selected_generator, selected_seed = self._selected_random_settings()
         self.status_var.set(
             f"Exporting GIF: {gif_width} × {gif_height}, "
             f"{duration_seconds} seconds, {GIF_FPS} FPS ({total_frames} frames), "
             f"{depth}-bit source, {pixel_size}×{pixel_size} pixel blocks, "
+            f"random generator: {selected_generator}, "
             f"screen effect: {screen_effect}..."
         )
 
@@ -6268,7 +6368,7 @@ class RandomPixelGenerator:
             args=(
                 output_path, depth, pixel_size, bilinear,
                 duration_seconds, gif_resolution, palette_for_depth(self.low_bit_palettes, depth),
-                screen_effect,
+                screen_effect, selected_generator, selected_seed,
             ),
             daemon=True,
         ).start()
@@ -6276,7 +6376,8 @@ class RandomPixelGenerator:
     def _gif_worker(
         self, output_path, depth, pixel_size, bilinear,
         duration_seconds, gif_resolution, custom_palette=None,
-        screen_effect="None",
+        screen_effect="None", random_generator=DEFAULT_RANDOM_GENERATOR,
+        random_seed=None,
     ):
         try:
             def report_progress(frame_number):
@@ -6292,6 +6393,8 @@ class RandomPixelGenerator:
                 resolution=gif_resolution,
                 custom_palette=custom_palette if depth <= 4 else None,
                 screen_effect=screen_effect,
+                random_generator=random_generator,
+                random_seed=random_seed,
             )
             self.gif_queue.put(("success", output_path))
         except Exception as exc:
@@ -6362,6 +6465,8 @@ class RandomPixelGenerator:
         cancel_control=None,
         screen_effect="None",
         custom_palette=None,
+        random_generator=DEFAULT_RANDOM_GENERATOR,
+        random_seed=None,
     ):
         try:
             if cancel_control is not None:
@@ -6370,8 +6475,8 @@ class RandomPixelGenerator:
                 self.video_queue.put(("progress", frame_number))
 
             if source_type == "random":
-                # Every output frame gets a fresh pattern. GPU/Automatic uses
-                # OpenCL to generate and rotate batches before FFmpeg encoding.
+                # Every output frame gets a fresh pattern from the selected
+                # PRNG. OpenCL accelerates batch rotation when GPU is available.
                 video_info = encode_random_h264_video(
                     output_path,
                     width,
@@ -6390,6 +6495,8 @@ class RandomPixelGenerator:
                     cancel_control=cancel_control,
                     custom_palette=custom_palette if export_depth <= 4 else None,
                     screen_effect=screen_effect,
+                    random_generator=random_generator,
+                    random_seed=random_seed,
                 )
             else:
                 video_info = encode_rotating_image_h264_video(
@@ -6540,6 +6647,7 @@ class RandomPixelGenerator:
             "pixel_size": int(self.pixel_size_var.get()),
             "bilinear": bool(self.bilinear_var.get()),
             "screen_effect": self.applied_screen_effect,
+            "random_generator": self.random_generator_var.get(),
         }
         self.bookmarks.append(record)
         try:
@@ -6576,6 +6684,10 @@ class RandomPixelGenerator:
         if saved_effect in SCREEN_EFFECT_OPTIONS:
             self.applied_screen_effect = saved_effect
             self.screen_effect_var.set(saved_effect)
+        saved_generator = str(record.get("random_generator", self.random_generator_var.get()))
+        if saved_generator in RANDOM_GENERATOR_OPTIONS:
+            self.random_generator_var.set(saved_generator)
+        # Legacy bookmark random_seed values are intentionally ignored.
         state["fractal_type"] = fractal_type
         self.current_fractal_type = fractal_type
         self.fractal_type_var.set(fractal_type)
@@ -7064,19 +7176,21 @@ class RandomPixelGenerator:
         self.batch_progress = ttk.Progressbar(window, maximum=count, value=0, length=420)
         self.batch_progress.pack(padx=15, pady=8)
         ttk.Button(window, text="Cancel batch", command=self.batch_cancel_event.set).pack(pady=(2, 14))
+        selected_generator, selected_seed = self._selected_random_settings()
         threading.Thread(
             target=self._batch_generation_worker,
             args=(count, family, folder, width, height, depth, pixel_size,
                   bool(self.bilinear_var.get()), self.rendering_mode_var.get(),
                   list(self.active_palette_stops) if self.active_palette_stops else None,
                   self.active_palette_name, bool(self.gallery_auto_save_var.get()),
-                  palette_for_depth(self.low_bit_palettes, depth)),
+                  palette_for_depth(self.low_bit_palettes, depth),
+                  selected_generator, selected_seed),
             daemon=True,
         ).start()
 
-    def _batch_generation_worker(self, count, family, folder, width, height, depth, pixel_size, bilinear, rendering_mode, palette_stops, palette_name, auto_save_gallery, low_bit_palette=None):
+    def _batch_generation_worker(self, count, family, folder, width, height, depth, pixel_size, bilinear, rendering_mode, palette_stops, palette_name, auto_save_gallery, low_bit_palette=None, random_generator=DEFAULT_RANDOM_GENERATOR, random_seed=None):
         completed = 0
-        rng = np.random.default_rng()
+        rng = create_random_generator(random_generator, random_seed)
         families = list(FRACTAL_TYPE_OPTIONS)
         try:
             gallery_dir = get_gallery_directory()
@@ -7101,6 +7215,7 @@ class RandomPixelGenerator:
                     "view_state": view_state, "width": width, "height": height,
                     "depth": depth, "pixel_size": pixel_size, "bilinear": bilinear,
                     "palette_name": palette_name, "batch_index": index + 1,
+                    "random_generator": random_generator,
                 }
                 _atomic_write_json(os.path.splitext(output_path)[0] + ".json", metadata)
                 if auto_save_gallery:
