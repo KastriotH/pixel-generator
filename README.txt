@@ -8,7 +8,7 @@ Features
 - Theme changes apply immediately without restarting the application; Nord Dark is the default
 - Selected theme is remembered between launches in a separate per-user theme_preference.json settings file
 - Themed ttk controls, menus, classic Tk sliders, preview canvas and About hyperlink follow the active palette
-- Themes menu is positioned immediately to the left of About at the far-right side of the application menu bar; About remains the rightmost menu and displays: Pixel Generator V1.5
+- Themes menu is positioned immediately to the left of About at the far-right side of the application menu bar; About remains the rightmost menu and displays: Pixel Generator V1.7
 - The About window includes a clickable GitHub project link that opens https://github.com/KastriotH/pixel-generator in the default web browser
 - Default image size: 1920 × 1080
 - Default color depth: 1 bit (pure black and pure white)
@@ -30,7 +30,7 @@ Features
 - Each fractal generation randomizes the view center, zoom level and color-cycle mapping; Julia and Phoenix also randomize their defining complex parameters; some generations show broader overviews while others explore detailed regions
 - Fractals honor the selected 1–24-bit color depth and use the current pixel-block and applied screen-effect settings
 - Changing the fractal type while viewing a fractal regenerates immediately; changing color depth or resolution also regenerates the currently selected fractal family
-- Fractal renderer offers three modes: Automatic (benchmarks CPU vs OpenCL GPU), CPU (Numba multi-threaded), and GPU (OpenCL); the selected mode is remembered between launches
+- Fractal renderer offers three modes: CPU (Numba multi-threaded, default), Automatic (benchmarks CPU vs OpenCL GPU), and GPU (OpenCL); the selected mode is remembered between launches
 - Automatic mode benchmarks the selected fractal family at a representative resolution, caches the CPU/GPU decision by device/driver, CPU configuration, fractal family and selected output resolution, and prefers CPU when results are within 3%
 - GPU mode uses PyOpenCL and the NVIDIA OpenCL driver; Automatic mode falls back to Numba CPU if no compatible OpenCL GPU is found or GPU initialization fails
 - OpenCL GPU kernels use double precision for the fractal escape-time iteration; GPU computation is row-chunked to bound temporary memory and the existing color/palette pipeline is shared with CPU output
@@ -53,7 +53,7 @@ Features
 - Fractal Animation Studio can also export an animated fractal GIF alongside MP4; it reuses the current fractal family, saved viewport and complex parameters, custom palette, zoom target, pixel size, applied screen effect and 0–720° rotation
 - Fractal Animation Studio GIF export includes a dedicated resolution dropdown with exactly the same 13 presets as the normal GIF exporter; its selected resolution is applied to the actual fractal rendering and every saved GIF frame
 - Fractal Animation Studio GIFs use the standard GIF timing: 30 FPS and 1–30 seconds, regardless of the MP4 frame-rate selector; a shared palette is sampled from the animation to keep colors stable
-- Video codec selector offers H.264/AVC and H.265/HEVC. H.265/HEVC is the default to preserve the previous export behavior.
+- Video codec selector offers H.264/AVC and H.265/HEVC. H.264/AVC is the default.
 - Bitrate-controlled H.264/AVC and H.265/HEVC exports use resolution-based fixed targets. Fresh random-image video at 1×1 uses constrained quality mode: H.264 NVENC VBR-CQ 12 and CPU x264 CRF 12 share a 500 Mbit/s ceiling at every resolution; H.265 uses VBR-CQ/CRF 20 with the same 500 Mbit/s maximum-bitrate ceiling at every resolution. Both codecs encode 1×1 frames as intra-only.
 - H.264/AVC prefers NVIDIA h264_nvenc and falls back to CPU libx264 when NVENC is unavailable; H.265/HEVC prefers NVIDIA hevc_nvenc and falls back to CPU libx265. Each codec has an independent runtime encoder probe and fallback cache.
 - OpenCL accelerates random-frame generation and image rotation; NVENC accelerates video compression when available. If NVENC cannot initialize, CPU software encoding remains available.
@@ -68,9 +68,9 @@ Features
 - Frame rate: 30, 60, or 120 FPS; the compact slider has exactly three positions
 - Video duration slider has exactly 60 discrete whole-second positions (1–60 seconds), with a 600-pixel track for easier selection; it sits beside the compact three-position frame-rate slider (30, 60 or 120 FPS)
 - Video image rotation has a 0–720° slider and Clockwise/Counterclockwise direction selector; 0° leaves the image unchanged, 360° completes one full turn and 720° completes two full turns, and rotation is smooth across the video. FFmpeg CPU-path direction mapping is validated using decoded video frames; OpenCL uses the matching image-coordinate convention
-- H.264/AVC and H.265/HEVC use a fixed 200 Mbit/s target for normal exports; the target bitrate selector has been removed
-- Fresh random-image video at 1×1 automatically uses Constant Quality Mode; other pixel sizes and fractal video remain at the fixed 200 Mbit/s target
-- The codec is selectable in the main video controls and Fractal Animation Studio; H.265/HEVC remains the default
+- Fixed-bitrate MP4 exports use resolution-based targets: 200 Mbit/s at 1920×1080 and 300 Mbit/s at 3840×2160. Random Pixel CPU H.264 exports with 2×2–32×32 pixel doubling use a 300 Mbit/s target at every supported resolution; the target bitrate selector has been removed.
+- Fresh random-image video at 1×1 automatically uses Constant Quality Mode. GPU H.264, H.265, and Fractal Generator exports retain their existing resolution-based bitrate profiles.
+- The codec is selectable in the main video controls and Fractal Animation Studio; H.264/AVC is the default
 - FFmpeg child console windows are suppressed on Windows
 - Video export streams frames to FFmpeg to limit memory use
 - Video resolution limits depend on codec: H.264/AVC remains limited to 8,294,400 pixels per frame (up to 3840 × 2160 / 4K UHD); H.265/HEVC supports up to 35,651,584 pixels per frame (including 7680 × 4320 / 8K UHD, subject to the selected encoder and frame-rate limits)
@@ -89,7 +89,7 @@ Windows executable build
 4. EXE will be created at:
    dist\RandomPixelGenerator.exe
 
-The build installs NumPy, Numba, llvmlite, PyOpenCL, Pillow, imageio-ffmpeg, ttkbootstrap 2.2.7, cryptography and PyInstaller. ttkbootstrap supplies the 30 built-in themes; PyOpenCL supplies the OpenCL Python bindings; Pillow provides GIF encoding; cryptography supplies ChaCha20 and AES-256-CTR. GIF palette generation uses a small sample sheet and regenerates frames from internally generated per-frame random values to keep memory use controlled for longer exports.
+The build installs NumPy, Numba, llvmlite, PyOpenCL, Pillow, imageio-ffmpeg, ttkbootstrap 2.2.7 and PyInstaller. ttkbootstrap supplies the 30 built-in themes; PyOpenCL supplies the OpenCL Python bindings; Pillow provides GIF encoding. GIF palette generation uses a small sample sheet and regenerates frames from internally generated per-frame random values to keep memory use controlled for longer exports.
 Window position settings are stored separately in the user profile (under %APPDATA%\RandomPixelGenerator on Windows); they do not need to be packaged with the EXE. The selected theme is saved separately in theme_preference.json in the same folder.
 This package was prepared in a non-Windows environment. A native Windows
 EXE has not been compiled or tested here.
@@ -131,7 +131,7 @@ GPU acceleration requirements
 -----------------------------
 - Install a current NVIDIA GeForce driver for the RTX 3070 Ti. The Windows driver provides the vendor OpenCL implementation; PyOpenCL alone is not an OpenCL device driver.
 - PyOpenCL's Windows wheel uses the Khronos OpenCL ICD Loader. The NVIDIA driver registers the actual NVIDIA OpenCL device with Windows.
-- In the application, choose Automatic to benchmark the selected fractal on CPU and GPU, CPU to force the Numba renderer, or GPU to force OpenCL. The selected mode is remembered between launches. The same Renderer selection controls H.264 and H.265 video frame generation/rotation: Automatic tries OpenCL and falls back to CPU, GPU forces OpenCL, and CPU forces the CPU frame-generation/FFmpeg rotation path.
+- The Renderer defaults to CPU. Choose Automatic to benchmark the selected fractal on CPU and GPU, or GPU to force OpenCL. The selected mode is remembered between launches. The same Renderer selection controls H.264 and H.265 video frame generation/rotation: Automatic tries OpenCL and falls back to CPU, GPU forces OpenCL, and CPU forces the CPU frame-generation/FFmpeg rotation path.
 - Automatic mode caches a decision for each fractal family and exact selected image resolution, tied to the CPU, Numba version, GPU device, driver and PyOpenCL version.
 - If no OpenCL GPU is available, Automatic mode uses the Numba CPU renderer for fractals and the CPU random-frame + FFmpeg rotation path for video exports. Explicit GPU mode displays a diagnostic instead of silently changing modes.
 - GPU device compilation is performed by the installed driver on first use. The first GPU render may take extra time while its OpenCL program is compiled; subsequent renders reuse the program.
@@ -145,7 +145,7 @@ OpenCL GPU validation
 1. Update/install the NVIDIA GeForce driver for the RTX 3070 Ti. PyOpenCL is a Python binding; the actual OpenCL implementation is supplied by the NVIDIA driver.
 2. Rebuild the EXE with build_windows.bat. The build collects PyOpenCL's native extension, required DLLs, package data and metadata without recursively collecting unrelated test modules.
 3. Run `py -3 diagnose_opencl.py` from the extracted source folder to list OpenCL platforms/devices and check FP64 support. The RTX 3070 Ti must appear as an OpenCL GPU with double-precision support.
-4. Launch Pixel Generator and choose GPU to force the RTX 3070 Ti, CPU to force the CPU, or Automatic. For fractals, Automatic benchmarks and caches the CPU/GPU choice; for video exports, Automatic uses OpenCL when available and falls back to CPU. The export completion dialog identifies the renderer and video encoder actually used.
+4. Launch Pixel Generator (CPU is the default renderer) and choose GPU to force the RTX 3070 Ti or Automatic to benchmark CPU vs GPU. For fractals, Automatic benchmarks and caches the CPU/GPU choice; for video exports, Automatic uses OpenCL when available and falls back to CPU. The export completion dialog identifies the renderer and video encoder actually used.
 5. Run `py -3 test_opencl_fractal_backend.py` to compare CPU/GPU image output on a PC with a compatible OpenCL GPU. Run `py -3 benchmark_cpu_gpu.py` for fractal timings at 1920 × 1080 and 3840 × 2160.
 6. Run `py -3 benchmark_video_backends.py` to compare CPU vs OpenCL random-frame generation and rotation at 1920 × 1080. Use `--width`, `--height`, `--seconds` and `--fps` to test other video modes.
 
@@ -208,9 +208,9 @@ NVENC hardware or drivers.
 
 H.264 / H.265 video encoding
 ----------------------------
-- The Video codec selector offers H.264/AVC and H.265/HEVC. H.265/HEVC remains the default to preserve the earlier application behavior.
-- Normal target-bitrate exports use a fixed 200 Mbit/s target; the bitrate selector has been removed from both video dialogs.
-- Random-image video at 1×1 uses Constant Quality Mode automatically; other random pixel sizes and fractal exports retain the 200 Mbit/s target.
+- The Video codec selector offers H.264/AVC and H.265/HEVC. H.264/AVC is the default; H.265/HEVC remains available as an option.
+- Fixed-bitrate exports use resolution-based targets: 200 Mbit/s at 1920×1080 and 300 Mbit/s at 3840×2160. Random Pixel CPU H.264 exports with 2×2–32×32 pixel doubling use 300 Mbit/s at all supported resolutions; the bitrate selector has been removed from both video dialogs.
+- Random-image video at 1×1 uses Constant Quality Mode automatically; GPU H.264, H.265, and Fractal Generator exports retain their existing resolution-based bitrate profiles.
 - H.264 probes h264_nvenc and falls back to CPU libx264. H.265 probes hevc_nvenc and falls back to CPU libx265. The two encoder capability results are cached independently.
 - NVENC is selected only after FFmpeg successfully encodes an eight-frame 256 × 256 quality-mode probe. H.264 NVENC quality mode uses VBR-CQ 12 (`-b:v 0`) with a 500 Mbit/s ceiling at every resolution, intra-only GOP, no B-frames/AQ/lookahead. CPU H.264 uses CRF 12 with the matching VBV ceiling; CRF is required because x264 ignores VBV in CQP mode. H.265 NVENC quality mode uses VBR-CQ 20 with a 500 Mbit/s ceiling and a one-second VBV buffer; CPU H.265 uses CRF 20 with the matching VBV maximum and 50% initial fullness.
 - The app searches for a system FFmpeg on PATH first, then the imageio-ffmpeg bundled executable. This permits a system build with NVIDIA NVENC support to be used when the bundled FFmpeg does not contain it.
@@ -363,41 +363,21 @@ itself does not alter the current image or exports.
 
 Regression coverage: test_screen_effects.py
 
-RANDOM GENERATOR SELECTOR (2026-11-28)
---------------------------------------
-A Random generator selector is available in the main window. The selected
-source is used for random pixel images, randomized fractal parameters, random
-MP4 frames, random GIF frames, and batch fractal generation.
+RANDOM GENERATOR (PCG64DXSM)
+---------------------------
+Pixel Generator now uses PCG64DXSM exclusively for random pixel images,
+randomized fractal parameters, MP4 frames, GIF frames and other random
+generation. Other PRNG implementations and the generator selector have been
+removed. The main window displays the fixed generator name instead of a
+selector.
 
-User-facing seed controls have been removed for every generator. Each new
-generation or export obtains fresh internal entropy automatically, so the user
-does not need to enter, clear, or manage seeds. Legacy bookmark seed values
-are ignored.
+User-facing seed controls remain disabled. Each new generation or export
+obtains fresh internal entropy automatically. Legacy bookmark generator and
+seed fields are ignored. PCG64DXSM is NumPy's 64-bit PCG-family BitGenerator.
 
-Supported algorithms:
-- PCG64 and PCG64DXSM
-- Mersenne Twister (MT19937)
-- Philox and SFC64
-- Xoshiro256**
-- XORShift128+
-- WELL512a
-- ChaCha20
-- AES-256-CTR
-- OS CSPRNG (SystemRandom)
-
-The first five are NumPy BitGenerators. Xoshiro256**, XORShift128+ and WELL512a
-use Numba-compiled generators. ChaCha20 and AES-256-CTR use the cryptography
-package, which is installed by requirements.txt and build_windows.bat and
-collected into the Windows EXE. OS CSPRNG uses operating-system randomness.
-
-When GPU video rendering is selected, the chosen generator creates the source
-frames and OpenCL accelerates the progressive rotation step. With 0° rotation,
-there is no OpenCL operation to accelerate, so the export reports CPU rendering.
-This keeps the selected algorithm consistent instead of silently substituting
-the OpenCL kernel's own random sequence. GIF and MP4 exports honor the same generator
-selection. Fractal snapshot animation exports use the already-generated
-fractal image, so changing the selector affects the next fractal generation,
-not an existing snapshot.
+OpenCL continues to accelerate supported rendering and rotation operations;
+random numbers are produced consistently by PCG64DXSM on the CPU before GPU
+processing where applicable.
 
 Regression coverage: test_random_generators.py and test_opencl_video_export.py
 
@@ -444,10 +424,10 @@ Resolution-based MP4 bitrate profiles (2026-11-28)
 -------------------------------------------------
 - 1920x1080 exports use a 200 Mbit/s target.
 - 3840x2160 exports use a 300 Mbit/s target.
-- The targets are unchanged at 30, 60, and 120 FPS and are shared by CPU
-  software encoding and NVIDIA NVENC.
-- The profiles apply to random-video, rotating-image, and Fractal Animation
-  Studio MP4 exports for both H.264 and H.265.
+- The general resolution targets are unchanged at 30, 60, and 120 FPS. Random Pixel CPU H.264 with 2×2–32×32 pixel doubling is the exception and uses 300 Mbit/s, including at 1080p.
+- The general profiles apply to random-video, rotating-image, and Fractal Animation
+  Studio MP4 exports for both H.264 and H.265, except for the Random Pixel CPU
+  H.264 2×2–32×32 profile, which uses 300 Mbit/s.
 - Random-video exports at 1x1 always use codec-specific constant-quality mode
   at every resolution, because full-resolution random noise is difficult to
   compress cleanly with fixed bitrate targets. Pixel-doubled exports (2x2 and
@@ -522,3 +502,39 @@ Random Pixel video exports using 2x2 through 32x32 pixel doubling now use a
 targeted response to 1080p/120 FPS artifacting observed with 2x2 and 3x3
 patterns. The 1x1 constant-quality profile, NVENC H.264, H.265, and all Fractal
 Generator video exports keep their previous rate-control settings.
+
+
+Current startup defaults (2026-11-29)
+-------------------------------------
+- Renderer: CPU (Numba). Automatic and GPU remain selectable. Legacy saved Automatic defaults from earlier versions migrate to CPU; an explicit Automatic selection in this version is remembered.
+- Video codec: H.264/AVC. H.265/HEVC remains selectable.
+- The Renderer and Video codec controls are grouped side by side in the main Generate & Export row.
+
+CRT AND RETRO DISPLAY SHADERS
+-----------------------------
+The Screen Shader dropdown now includes additional CRT-style looks alongside
+existing image effects: CRT Scanlines, Fine Scanlines, Heavy Scanlines,
+Soft Scanlines, Dense Scanlines, Interlaced Scanlines, RGB Scanlines,
+Bright Scanlines, CRT TV, CRT Monitor, Retro TV, Aperture Grille, Shadow Mask,
+Phosphor Glow, and VHS / Analog TV. These are deterministic
+post-processing effects applied to the active preview and supported image,
+GIF, and video export paths after selecting an item and pressing Apply Effect.
+The Shader dropdown and Apply Effect button are positioned immediately to the
+right of the Video codec selector, beside the Renderer control.
+
+All fifteen CRT/retro shaders use dedicated OpenCL 1.2 GPU kernels when a compatible
+OpenCL device is available, independently of whether the main Renderer is set to
+CPU or GPU. Video and GIF processing groups shader work into small frame batches.
+If PyOpenCL, the OpenCL device, or shader compilation is unavailable, the existing
+NumPy/Pillow CPU implementation is used automatically. Other image effects keep
+their existing CPU implementation. Preview status identifies the active shader
+backend (OpenCL GPU or CPU fallback).
+
+Regression coverage: test_screen_effects.py and test_control_layout_order.py
+
+ADDITIONAL SCANLINE STYLES (2026-11-29)
+-------------------------------------
+Added Fine, Heavy, Soft, Dense, Interlaced, RGB, and Bright Scanlines to the
+Screen effects dropdown. Each variant has a matching OpenCL 1.2 GPU kernel
+branch and a CPU fallback implementation. They use the existing preview and
+supported PNG, GIF, and video export processing paths.
