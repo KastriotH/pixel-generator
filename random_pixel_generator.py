@@ -157,17 +157,126 @@ def _remove_incomplete_video_file(output_path, retries=40, delay=0.25):
 
 IMAGE_MAX_SIDE = 20000
 IMAGE_MAX_PIXELS = 100_000_000
-VIDEO_MAX_PIXELS = 8_294_400  # 3840 × 2160
+VIDEO_MAX_PIXELS_H264 = 8_294_400  # Application limit: 3840 × 2160 (4K UHD)
+VIDEO_MAX_PIXELS_HEVC = 35_651_584  # HEVC Level 6.x maximum luma picture size (8K UHD class)
+# Backward-compatible alias for code/tests that mean the original H.264 limit.
+VIDEO_MAX_PIXELS = VIDEO_MAX_PIXELS_H264
 VIDEO_FPS_OPTIONS = (30, 60, 120)
 COLOR_DEPTH_OPTIONS = (1, 2, 4, 8, 16, 24)
 VIDEO_DEFAULT_FPS = 60
 VIDEO_DEFAULT_SECONDS = 10
 VIDEO_MIN_SECONDS = 1
 VIDEO_MAX_SECONDS = 60
-VIDEO_DEFAULT_BITRATE_KBPS = 200000  # Fixed target for all bitrate-controlled exports
-VIDEO_QUALITY_MODE_QP = 12  # H.264 constant-quality level for random 1x1 video
+VIDEO_DEFAULT_BITRATE_KBPS = 200000  # Default fixed target for other resolutions
+VIDEO_1080P_BITRATE_KBPS = 200000
+VIDEO_4K_BITRATE_KBPS = 300000
+# Random Pixel 2x2–32x32 exports encoded with CPU H.264 use a higher fixed
+# target to reduce visible quantization/pulsing seen at 1080p120.
+VIDEO_RANDOM_PIXEL_CPU_H264_DOUBLED_BITRATE_KBPS = 300000
+RANDOM_1X1_VIDEO_MAX_WIDTH = 1920
+RANDOM_1X1_VIDEO_MAX_HEIGHT = 1080
+
+
+def random_video_export_resolution_limit_message(source_type, pixel_size, width, height):
+    """Explain the 1080p ceiling for full-resolution random-pixel video only.
+
+    This restriction is deliberately export-specific: it does not limit PNG
+    output, random-image generation itself, or any Fractal Generator export.
+    """
+    try:
+        is_random_1x1 = (
+            str(source_type).strip().lower() == "random"
+            and int(pixel_size) == 1
+        )
+        width = int(width)
+        height = int(height)
+    except (TypeError, ValueError):
+        return None
+    if not is_random_1x1:
+        return None
+    if width <= RANDOM_1X1_VIDEO_MAX_WIDTH and height <= RANDOM_1X1_VIDEO_MAX_HEIGHT:
+        return None
+    return (
+        "Random Pixel video export with 1×1 pixel doubling is limited to "
+        "1920 × 1080. Higher resolutions create extremely complex, rapidly "
+        "changing frames that can overwhelm video encoders and make playback "
+        "unreliable in media players. Reduce the image resolution or increase "
+        "pixel doubling to 2×2 or higher. This restriction does not apply to "
+        "Fractal Generator video exports or PNG images."
+    )
+
+
+def _video_bitrate_for_resolution(width, height, requested_bitrate_kbps=VIDEO_DEFAULT_BITRATE_KBPS):
+    """Return the fixed target bitrate for the requested output resolution.
+
+    The 1080p and 4K profiles are resolution-based, not frame-rate-based, so
+    the same target is used at 30, 60 and 120 FPS and for CPU/NVENC encoders.
+    Other resolutions retain the caller's requested/default bitrate.
+    """
+    try:
+        dimensions = tuple(sorted((int(width), int(height)), reverse=True))
+        requested = int(requested_bitrate_kbps)
+    except (TypeError, ValueError):
+        return int(requested_bitrate_kbps)
+    if dimensions == (3840, 2160):
+        return VIDEO_4K_BITRATE_KBPS
+    if dimensions == (1920, 1080):
+        return VIDEO_1080P_BITRATE_KBPS
+    return requested
+
+
+def _random_pixel_cpu_h264_bitrate_kbps(pixel_size, encoder_info, requested_bitrate_kbps):
+    """Raise only Random Pixel doubled CPU H.264 exports to 300 Mbit/s.
+
+    The observed artifacting was limited to 2x2/3x3 Random Pixel exports using
+    libx264. GPU H.264, both HEVC encoders, 1x1 quality mode, and fractal video
+    exports retain their existing bitrate policies.
+    """
+    try:
+        pixel_size = int(pixel_size)
+        requested = int(requested_bitrate_kbps)
+    except (TypeError, ValueError):
+        return int(requested_bitrate_kbps)
+    if not 2 <= pixel_size <= 32 or not isinstance(encoder_info, dict):
+        return requested
+    encoder = str(encoder_info.get("encoder", "")).strip().lower()
+    codec_key = str(encoder_info.get("codec_key", "")).strip().lower()
+    if not codec_key:
+        codec_key = "h264" if encoder in ("libx264", "h264_nvenc") else "hevc"
+    if encoder == "libx264" and codec_key == "h264":
+        return VIDEO_RANDOM_PIXEL_CPU_H264_DOUBLED_BITRATE_KBPS
+    return requested
+
+
+def _random_video_uses_quality_mode(pixel_size, width=None, height=None):
+    """Use constant-quality encoding for every full-resolution 1x1 export.
+
+    At 1x1, every output pixel is independently generated and the video has
+    very high spatial and temporal detail. Fixed bitrate targets can cause
+    visible artifacts, so 1x1 always uses the codec-specific quality mode,
+    including at the 1080p and 4K bitrate-profile resolutions. Pixel-doubled
+    exports (2x2 and above) continue using the fixed bitrate profiles.
+
+    Width and height remain accepted for compatibility and are used by the
+    codec-specific quality-mode VBV limits later in the pipeline.
+    """
+    try:
+        return int(pixel_size) == 1
+    except (TypeError, ValueError):
+        return str(pixel_size).strip().lower() in ("1", "1x1")
+
+
+VIDEO_QUALITY_MODE_QP = 12  # H.264 quality level used by NVENC CQ / x264 CRF
+VIDEO_H264_QUALITY_MODE_DEFAULT_MAXRATE_KBPS = 500_000  # 500 Mbit/s peak ceiling for all 1x1 resolutions
+VIDEO_H264_QUALITY_MODE_4K120_AVG_TARGET_KBPS = 450_000  # 450 Mbit/s target, 500 Mbit/s peak at 4K120
+VIDEO_H264_QUALITY_MODE_VBV_BUFFER_KBPS = 1_000_000  # Two-second VBV buffer for non-4K120 quality mode
+VIDEO_H264_4K120_CBR_BITRATE_KBPS = 500_000  # Strict 500 Mbit/s CBR for random 4K120 H.264
+VIDEO_H264_4K120_CBR_BUFFER_KBPS = 500_000  # One-second VBV buffer for 4K120 CBR
+VIDEO_H264_QUALITY_MODE_GOP_SECONDS = 10  # Avoid all-I-frame bitrate spikes on random 1x1 video
+# Backward-compatible alias: 4K now uses the same 500 Mbit/s ceiling as every resolution.
+VIDEO_H264_QUALITY_MODE_4K_MAXRATE_KBPS = VIDEO_H264_QUALITY_MODE_DEFAULT_MAXRATE_KBPS
 VIDEO_HEVC_QUALITY_MODE_CQ = 20  # Higher HEVC CQ reduces oversized 1x1 random-noise files
-VIDEO_HEVC_QUALITY_MODE_MAXRATE_KBPS = VIDEO_DEFAULT_BITRATE_KBPS  # 200 Mbit/s playback-friendly ceiling
+VIDEO_HEVC_QUALITY_MODE_MAXRATE_KBPS = 500_000  # 500 Mbit/s ceiling for 1x1 HEVC at all resolutions
 VIDEO_CODEC_OPTIONS = ("H.264", "H.265/HEVC")
 VIDEO_DEFAULT_CODEC = "H.265/HEVC"
 VIDEO_MAX_ROTATION_DEGREES = 720
@@ -2971,7 +3080,13 @@ def generate_random_image(width, height, depth, custom_palette=None, rng=None):
 
 
 def pixelate_image(image, pixel_size=1, bilinear=False):
-    """Apply square pixel blocks, optionally smoothing their transitions."""
+    """Apply square pixel blocks, optionally smoothing their transitions.
+
+    The nearest-neighbour RGB/RGBA/grayscale path uses Pillow's native affine
+    sampler and integer nearest-neighbour enlargement. This produces the same
+    top-left sample from every pixel block as the former NumPy repeat path,
+    but avoids creating large intermediate NumPy arrays at 4K and above.
+    """
     pixel_size = int(pixel_size)
     if not 1 <= pixel_size <= 32:
         raise ValueError("Pixel size must be between 1x1 and 32x32.")
@@ -2979,10 +3094,10 @@ def pixelate_image(image, pixel_size=1, bilinear=False):
         return image
 
     width, height = image.size
-    source_pixels = np.asarray(image)
-    sampled = source_pixels[::pixel_size, ::pixel_size]
 
     if bilinear:
+        source_pixels = np.asarray(image)
+        sampled = source_pixels[::pixel_size, ::pixel_size]
         if image.mode == "P":
             palette = image.getpalette()
             if palette is None:
@@ -2993,15 +3108,38 @@ def pixelate_image(image, pixel_size=1, bilinear=False):
             sampled_rgb = sampled
         else:
             sampled_rgb = np.asarray(image.convert("RGB"))[::pixel_size, ::pixel_size]
-        scaled = Image.fromarray(
+        return Image.fromarray(
             np.ascontiguousarray(sampled_rgb.astype(np.uint8)), mode="RGB"
         ).resize((width, height), Image.Resampling.BILINEAR)
-        return scaled
 
+    if image.mode in ("RGB", "RGBA", "L"):
+        grid_width = (width + pixel_size - 1) // pixel_size
+        grid_height = (height + pixel_size - 1) // pixel_size
+        # Pillow's affine transform samples destination pixel centers. The
+        # half-block offset makes those samples land exactly on source
+        # coordinates 0, pixel_size, 2*pixel_size, ... (same as [::p, ::p]).
+        sample_offset = -(pixel_size - 1) / 2.0
+        sampled = image.transform(
+            (grid_width, grid_height),
+            Image.Transform.AFFINE,
+            (pixel_size, 0, sample_offset, 0, pixel_size, sample_offset),
+            resample=Image.Resampling.NEAREST,
+        )
+        expanded = sampled.resize(
+            (grid_width * pixel_size, grid_height * pixel_size),
+            Image.Resampling.NEAREST,
+        )
+        if expanded.size != image.size:
+            expanded = expanded.crop((0, 0, width, height))
+        return expanded
+
+    # Retain the original indexed/less-common mode path, including palette
+    # preservation, for maximum compatibility.
+    source_pixels = np.asarray(image)
+    sampled = source_pixels[::pixel_size, ::pixel_size]
     expanded = np.repeat(
         np.repeat(sampled, pixel_size, axis=0), pixel_size, axis=1
     )[:height, :width]
-
     if image.mode == "P":
         result = Image.fromarray(expanded.astype(np.uint8), mode="P")
         palette = image.getpalette()
@@ -3079,6 +3217,28 @@ def apply_screen_effect_to_rgb_array(frame, effect="None"):
     return np.ascontiguousarray(np.asarray(apply_screen_effect(image, effect), dtype=np.uint8))
 
 
+def _write_all_to_pipe(pipe, data):
+    """Write every byte to an unbuffered FFmpeg stdin pipe.
+
+    ``Popen(..., bufsize=0)`` exposes a raw pipe whose ``write`` method may
+    accept fewer bytes than requested. That matters for 4K RGB frames (about
+    24.9 MB each): ignoring a short write shifts rawvideo frame boundaries and
+    can create visible corruption. Keep writing until the complete frame or
+    batch has been accepted, and fail clearly if the pipe stops making progress.
+    """
+    view = memoryview(data).cast("B")
+    total = len(view)
+    offset = 0
+    while offset < total:
+        written = pipe.write(view[offset:])
+        if written is None:
+            raise BlockingIOError("FFmpeg input pipe did not accept frame data.")
+        if written <= 0:
+            raise BrokenPipeError("FFmpeg input pipe closed before the full frame was written.")
+        offset += written
+    return total
+
+
 def _opencl_video_batch_size(width, height):
     """Choose a batch that keeps GPU allocations bounded on 1080p and 4K."""
     bytes_per_frame = max(1, int(width) * int(height) * 3)
@@ -3107,6 +3267,45 @@ def normalize_video_codec(codec):
 
 def video_codec_label(codec):
     return "H.264/AVC" if normalize_video_codec(codec) == "h264" else "H.265/HEVC"
+
+
+def video_max_pixels_for_codec(codec):
+    """Return the application's per-frame export limit for the selected codec.
+
+    H.264 retains the existing 4K UHD safety limit. HEVC uses the maximum
+    luma picture size specified for Levels 6.0–6.2, which admits 7680×4320
+    (8K UHD) while correctly rejecting an 8192×8192 square frame.
+    """
+    return (
+        VIDEO_MAX_PIXELS_HEVC
+        if normalize_video_codec(codec) == "hevc"
+        else VIDEO_MAX_PIXELS_H264
+    )
+
+
+def video_resolution_limit_message(codec):
+    """Return a codec-specific, user-facing explanation of the frame limit."""
+    if normalize_video_codec(codec) == "hevc":
+        return (
+            "H.265/HEVC video export is limited to 35,651,584 pixels per frame "
+            "(HEVC Level 6.x maximum; 7680 × 4320 / 8K UHD is supported). "
+            "Reduce the selected width or height if it exceeds this limit."
+        )
+    return (
+        "H.264/AVC video export is limited to 8,294,400 pixels per frame "
+        "(up to 3840 × 2160 / 4K UHD). Reduce the selected width or height."
+    )
+
+
+def validate_video_dimensions(width, height, codec):
+    """Validate positive frame dimensions against the chosen codec's limit."""
+    width, height = int(width), int(height)
+    if width <= 0 or height <= 0:
+        raise ValueError("Video width and height must be positive.")
+    limit = video_max_pixels_for_codec(codec)
+    if width * height > limit:
+        raise ValueError(video_resolution_limit_message(codec))
+    return width, height
 
 
 def _ffmpeg_binary_candidates():
@@ -3147,10 +3346,10 @@ def _ffmpeg_encoder_listing(ffmpeg_exe):
 def _probe_nvenc_encoder(ffmpeg_exe, encoder_name, quality_mode=False):
     """Initialize the requested NVENC rate-control mode before selecting it.
 
-    A successful VBR probe does not guarantee that the driver's constant-QP
-    path is usable. 1x1 random-pixel exports use constant QP, so probe that
-    exact mode separately and choose the CPU encoder before opening the real
-    frame pipe when NVENC cannot initialize it.
+    A successful normal VBR probe does not guarantee the driver's 1x1
+    constrained VBR-CQ path is usable. Probe the quality path separately and
+    choose the CPU encoder before opening the real frame pipe when NVENC cannot
+    initialize it.
     """
     probe_width = 256
     probe_height = 256
@@ -3160,24 +3359,29 @@ def _probe_nvenc_encoder(ffmpeg_exe, encoder_name, quality_mode=False):
     probe_frames = 8 if quality_mode else 1
     test_frame = bytes(probe_width * probe_height * 3) * probe_frames
     if quality_mode and encoder_name == "h264_nvenc":
-        # Independent random frames: no temporal prediction or adaptive QP.
-        # VBR-CQ is more robust than constqp on some Windows driver builds.
+        # Probe the same strict 4K/120 CBR profile used by production exports.
+        # Do not mix -cq with -b:v: NVENC VBR-CQ is quality-driven and does not
+        # reliably honor the requested average target for this random-noise input.
+        bitrate = VIDEO_H264_4K120_CBR_BITRATE_KBPS
+        gop_size = _h264_quality_mode_gop_frames(120)
         encoder_args = [
             "-c:v", encoder_name, "-preset", "p5", "-tune", "hq",
-            "-rc", "vbr", "-cq", str(VIDEO_QUALITY_MODE_QP), "-b:v", "0",
-            "-g", "0", "-bf", "0", "-rc-lookahead", "0",
+            "-rc", "cbr", "-b:v", f"{bitrate}k", "-maxrate", f"{bitrate}k",
+            "-bufsize", f"{VIDEO_H264_4K120_CBR_BUFFER_KBPS}k",
+            "-g", str(gop_size), "-bf", "0", "-no-scenecut", "1",
+            "-strict_gop", "1", "-rc-lookahead", "0",
             "-spatial-aq", "0", "-temporal-aq", "0",
         ]
     elif quality_mode and encoder_name == "hevc_nvenc":
-        # Match H.264's intra-only noise handling, but cap HEVC at 200 Mbit/s.
-        # CQ 20 (rather than QP 12) avoids the multi-gigabit HEVC output that
-        # can overwhelm common desktop players at 1080p120.
+        # Probe the same bounded VBR-CQ path used by every 1x1 HEVC export.
+        # CQ controls quality while maxrate/VBV cap the peak; -b:v 0 avoids
+        # turning the ceiling into an average-bitrate target.
         maxrate = VIDEO_HEVC_QUALITY_MODE_MAXRATE_KBPS
         encoder_args = [
             "-c:v", encoder_name, "-preset", "p5", "-tune", "hq",
             "-rc", "vbr", "-cq", str(VIDEO_HEVC_QUALITY_MODE_CQ),
-            "-b:v", f"{maxrate}k", "-maxrate", f"{maxrate}k",
-            "-bufsize", f"{maxrate * 2}k",
+            "-b:v", "0", "-maxrate", f"{maxrate}k",
+            "-bufsize", f"{maxrate}k",
             "-g", "0", "-bf", "0", "-rc-lookahead", "0",
             "-spatial-aq", "0", "-temporal-aq", "0",
         ]
@@ -3220,8 +3424,16 @@ def _probe_h264_nvenc(ffmpeg_exe, quality_mode=False):
     return _probe_nvenc_encoder(ffmpeg_exe, "h264_nvenc", quality_mode=quality_mode)
 
 
-def select_video_encoder(codec=VIDEO_DEFAULT_CODEC, force_refresh=False, quality_mode=False):
-    """Prefer NVENC for the codec and requested rate-control mode, then use CPU."""
+def select_video_encoder(
+    codec=VIDEO_DEFAULT_CODEC, force_refresh=False, quality_mode=False,
+    encoder_mode="Automatic",
+):
+    """Select an FFmpeg encoder, honoring an explicit CPU-renderer choice.
+
+    Automatic prefers a working NVENC encoder and falls back to libx264/libx265.
+    CPU skips NVENC entirely and selects the software encoder, so the Renderer
+    dropdown's CPU option also guarantees CPU-only video encoding.
+    """
     global _VIDEO_ENCODER_CACHE
     codec_key = normalize_video_codec(codec)
     nvenc_name = "h264_nvenc" if codec_key == "h264" else "hevc_nvenc"
@@ -3229,7 +3441,11 @@ def select_video_encoder(codec=VIDEO_DEFAULT_CODEC, force_refresh=False, quality
     pretty_codec = video_codec_label(codec)
     probe = _probe_h264_nvenc if codec_key == "h264" else _probe_hevc_nvenc
     quality_mode = bool(quality_mode)
-    cache_key = (codec_key, quality_mode)
+    normalized_encoder_mode = str(encoder_mode).strip().capitalize()
+    if normalized_encoder_mode not in ("Automatic", "Cpu", "Gpu"):
+        raise ValueError("Video encoder mode must be Automatic, CPU or GPU.")
+    force_cpu = normalized_encoder_mode == "Cpu"
+    cache_key = (codec_key, quality_mode, normalized_encoder_mode)
 
     with _VIDEO_ENCODER_CACHE_LOCK:
         if not isinstance(_VIDEO_ENCODER_CACHE, dict):
@@ -3254,37 +3470,42 @@ def select_video_encoder(codec=VIDEO_DEFAULT_CODEC, force_refresh=False, quality
                 continue
             inspected.append((ffmpeg_exe, listing))
 
-        for ffmpeg_exe, listing in inspected:
-            if nvenc_name not in listing:
-                continue
-            available, reason = probe(ffmpeg_exe, quality_mode=quality_mode)
-            if available:
-                selected = {
-                    "ffmpeg": ffmpeg_exe,
-                    "encoder": nvenc_name,
-                    "codec": pretty_codec,
-                    "codec_key": codec_key,
-                    "label": f"NVIDIA NVENC hardware encoder ({pretty_codec})",
-                    "hardware": True,
-                    "fallback_reason": None,
-                }
-                _VIDEO_ENCODER_CACHE[cache_key] = dict(selected)
-                return selected
-            nvenc_failures.append(f"{ffmpeg_exe}: {reason}")
+        # An explicit CPU renderer selection must not probe or select NVENC.
+        # This is separate from Automatic mode, which continues to prefer NVENC.
+        if not force_cpu:
+            for ffmpeg_exe, listing in inspected:
+                if nvenc_name not in listing:
+                    continue
+                available, reason = probe(ffmpeg_exe, quality_mode=quality_mode)
+                if available:
+                    selected = {
+                        "ffmpeg": ffmpeg_exe,
+                        "encoder": nvenc_name,
+                        "codec": pretty_codec,
+                        "codec_key": codec_key,
+                        "encoder_mode": normalized_encoder_mode,
+                        "label": f"NVIDIA NVENC hardware encoder ({pretty_codec})",
+                        "hardware": True,
+                        "fallback_reason": None,
+                    }
+                    _VIDEO_ENCODER_CACHE[cache_key] = dict(selected)
+                    return selected
+                nvenc_failures.append(f"{ffmpeg_exe}: {reason}")
 
         for ffmpeg_exe, listing in inspected:
             if software_name not in listing:
                 continue
-            reasons = nvenc_failures or (
+            reasons = [] if force_cpu else (nvenc_failures or (
                 [f"NVENC is not included (missing {nvenc_name}) in the available FFmpeg builds."]
                 if not any(nvenc_name in item[1] for item in inspected) else []
-            )
+            ))
             fallback_reason = "; ".join(reasons) if reasons else None
             selected = {
                 "ffmpeg": ffmpeg_exe,
                 "encoder": software_name,
                 "codec": pretty_codec,
                 "codec_key": codec_key,
+                "encoder_mode": normalized_encoder_mode,
                 "label": f"CPU software encoder ({software_name} {pretty_codec})",
                 "hardware": False,
                 "fallback_reason": fallback_reason,
@@ -3292,11 +3513,14 @@ def select_video_encoder(codec=VIDEO_DEFAULT_CODEC, force_refresh=False, quality
             _VIDEO_ENCODER_CACHE[cache_key] = dict(selected)
             return selected
 
-        details = nvenc_failures + listing_errors
+        details = (nvenc_failures if not force_cpu else []) + listing_errors
         detail_text = "\n".join(details)
+        if force_cpu:
+            requirement = f"the CPU software encoder {software_name}"
+        else:
+            requirement = f"a working NVIDIA {nvenc_name} encoder or the CPU {software_name} encoder"
         raise RuntimeError(
-            f"No usable {pretty_codec} encoder was found. FFmpeg needs a working "
-            f"NVIDIA {nvenc_name} encoder or the CPU {software_name} encoder."
+            f"No usable {pretty_codec} encoder was found. FFmpeg needs {requirement}."
             + (f"\n\nEncoder diagnostics:\n{detail_text}" if detail_text else "")
         )
 
@@ -3315,31 +3539,96 @@ def select_h264_encoder(force_refresh=False, quality_mode=False):
     )
 
 
+def _h264_quality_mode_maxrate_kbps(width=None, height=None, fps=None):
+    """Return the shared 500 Mbit/s ceiling for every 1x1 H.264 resolution.
+
+    The same constrained-quality ceiling is used by x264 and NVENC at all
+    output dimensions and frame rates. Non-1x1 exports continue using the
+    separate resolution-based fixed-bitrate profiles.
+    """
+    return int(VIDEO_H264_QUALITY_MODE_DEFAULT_MAXRATE_KBPS)
+
+
+def _h264_uses_strict_cbr_4k120(width=None, height=None, fps=None):
+    """Use strict bitrate control for random 4K120 H.264 exports.
+
+    Measurements from actual MediaInfo reports showed that the previous
+    CRF/VBR-CQ + VBV profile exceeded its advertised ceiling. At this demanding
+    workload, use a real 500 Mbit/s CBR target for both x264 and NVENC instead
+    of combining quality-priority mode with an average-rate target.
+    """
+    try:
+        width, height, fps = int(width), int(height), int(fps)
+    except (TypeError, ValueError):
+        return False
+    return max(width, height) == 3840 and min(width, height) == 2160 and fps >= 120
+
+
+def _h264_quality_mode_average_target_kbps(width=None, height=None, fps=None):
+    """Return the explicit average target for the 4K/120 H.264 CBR profile."""
+    if _h264_uses_strict_cbr_4k120(width, height, fps):
+        return int(VIDEO_H264_4K120_CBR_BITRATE_KBPS)
+    return 0
+
+
+def _h264_quality_mode_gop_frames(fps=None):
+    """Use a long GOP for 1x1 H.264 rather than encoding every frame as I."""
+    try:
+        fps = max(1, int(fps))
+    except (TypeError, ValueError):
+        fps = VIDEO_DEFAULT_FPS
+    return fps * int(VIDEO_H264_QUALITY_MODE_GOP_SECONDS)
+
+
 def _hevc_quality_mode_maxrate_kbps(width=None, height=None, fps=None):
-    """Return the HEVC 1x1 Quality Mode ceiling, safely scaled for tiny frames."""
+    """Return the shared 500 Mbit/s ceiling for every 1x1 HEVC resolution.
+
+    CPU x265 and NVENC use the same quality-driven VBV cap. Extremely small
+    outputs retain a conservative floor/cap calculation to avoid initializing
+    an unnecessarily large VBV for tiny frames.
+    """
     maxrate = int(VIDEO_HEVC_QUALITY_MODE_MAXRATE_KBPS)
     if width is not None and height is not None and fps is not None:
-        width, height, fps = int(width), int(height), int(fps)
+        try:
+            width, height, fps = int(width), int(height), int(fps)
+        except (TypeError, ValueError):
+            return maxrate
         if width > 0 and height > 0 and fps > 0 and width * height < 640 * 360:
-            # Very small CPU x265 encodes can fail to initialize with an
-            # unnecessarily huge VBV. Keep at least 500 kbit/s, then scale
-            # the ceiling with pixel throughput up to the normal 200 Mbit/s.
             safe_limit = max(500, int(width * height * fps / 1000))
             maxrate = min(maxrate, safe_limit)
     return maxrate
+
+
+def _libx264_cpu_preset(width=None, height=None, fps=None):
+    """Choose a less artifact-prone x264 preset for demanding 4K120 exports.
+
+    The old ultrafast preset prioritizes speed over compression efficiency. At
+    4K/120 with a fixed 300 Mbit/s ceiling, its weak compression can create
+    visible blocking/ringing that is not present with the NVENC p5 path. Since
+    this is an offline export (not a live capture), prefer better compression
+    efficiency for this workload and allow the export to take longer.
+    """
+    try:
+        width = int(width)
+        height = int(height)
+        fps = int(fps)
+    except (TypeError, ValueError):
+        return "ultrafast"
+    if width >= 3840 and height >= 2160 and fps >= 120:
+        return "fast"
+    return "ultrafast"
 
 
 def _video_encoder_arguments(
     encoder_info, bitrate_kbps=VIDEO_DEFAULT_BITRATE_KBPS,
     width=None, height=None, fps=None, quality_mode=False,
 ):
-    """Build either fixed-200-Mbit/s or constant-QP high-detail encoder arguments.
+    """Build fixed-bitrate or constrained-constant-quality encoder arguments.
 
     Random 1x1 images contain independent high-frequency pixels in every frame.
-    Bitrate-constrained VBR can change quantization substantially between frames,
-    making some frames look darker or flatter. Constant-quality rate control
-    keeps visual quality consistent; its bitrate can vary with frame content.
-    H.264 NVENC uses VBR-CQ, while HEVC NVENC and CPU encoders use constant QP.
+    Constrained quality mode retains a quality target but applies a VBV ceiling
+    to prevent extreme multi-gigabit output. H.264 uses NVENC VBR-CQ or x264
+    CRF+VBV; HEVC retains its existing VBR-CQ/CRF VBV strategy.
     """
     encoder = encoder_info["encoder"]
     codec_key = encoder_info.get("codec_key")
@@ -3351,46 +3640,90 @@ def _video_encoder_arguments(
     if quality_mode:
         qp = str(VIDEO_QUALITY_MODE_QP)
         if encoder == "h264_nvenc":
-            # Each 1x1 frame is independent random noise, so inter-frame
-            # prediction and adaptive quantization can introduce visible
-            # frame-to-frame contrast/brightness changes. Encode intra-only,
-            # with AQ and lookahead disabled, while retaining VBR-CQ to avoid
-            # the long-session constqp instability seen on some NVENC builds.
+            gop_size = _h264_quality_mode_gop_frames(fps)
+            if _h264_uses_strict_cbr_4k120(width, height, fps):
+                # Strict CBR is used only for 4K120 1x1 H.264. The previous
+                # VBR-CQ mode produced a measured 1,008 Mbit/s average even
+                # though MediaInfo declared a 500 Mbit/s maximum. With -rc cbr
+                # and b:v=maxrate=500M, the requested rate is unambiguous.
+                bitrate = VIDEO_H264_4K120_CBR_BITRATE_KBPS
+                return [
+                    "-c:v", encoder, "-preset", "p5", "-tune", "hq",
+                    "-rc", "cbr", "-b:v", f"{bitrate}k",
+                    "-maxrate", f"{bitrate}k",
+                    "-bufsize", f"{VIDEO_H264_4K120_CBR_BUFFER_KBPS}k",
+                    "-g", str(gop_size), "-bf", "0", "-no-scenecut", "1",
+                    "-strict_gop", "1", "-rc-lookahead", "0",
+                    "-spatial-aq", "0", "-temporal-aq", "0", *format_args,
+                ]
+            maxrate = _h264_quality_mode_maxrate_kbps(width, height, fps)
             return [
                 "-c:v", encoder, "-preset", "p5", "-tune", "hq",
-                "-rc", "vbr", "-cq", qp, "-b:v", "0",
-                "-g", "0", "-bf", "0", "-rc-lookahead", "0",
+                "-rc", "vbr", "-cq", qp,
+                "-b:v", "0", "-maxrate", f"{maxrate}k",
+                "-bufsize", f"{VIDEO_H264_QUALITY_MODE_VBV_BUFFER_KBPS}k",
+                "-g", str(gop_size), "-bf", "0", "-no-scenecut", "1",
+                "-strict_gop", "1", "-rc-lookahead", "0",
                 "-spatial-aq", "0", "-temporal-aq", "0", *format_args,
             ]
         if encoder == "hevc_nvenc":
-            # Intra-only VBR-CQ prevents frame-to-frame temporal decisions and
-            # the 200 Mbit/s ceiling keeps 120 FPS HEVC files practical to play.
-            maxrate = VIDEO_HEVC_QUALITY_MODE_MAXRATE_KBPS
+            # Intra-only VBR-CQ prevents frame-to-frame temporal decisions.
+            # CQ remains the quality target; maxrate is the shared 500 Mbit/s
+            # ceiling. A one-second VBV buffer limits large short-term bursts.
+            maxrate = _hevc_quality_mode_maxrate_kbps(width, height, fps)
             return [
                 "-c:v", encoder, "-preset", "p5", "-tune", "hq",
                 "-rc", "vbr", "-cq", str(VIDEO_HEVC_QUALITY_MODE_CQ),
-                "-b:v", f"{maxrate}k", "-maxrate", f"{maxrate}k",
-                "-bufsize", f"{maxrate * 2}k",
+                "-b:v", "0", "-maxrate", f"{maxrate}k",
+                "-bufsize", f"{maxrate}k",
                 "-g", "0", "-bf", "0", "-rc-lookahead", "0",
                 "-spatial-aq", "0", "-temporal-aq", "0", *format_args,
             ]
         if encoder == "libx264":
-            # Match the H.264 NVENC random-noise path: one independently
-            # encoded I-frame per source frame, no B-frames or AQ.
+            preset = _libx264_cpu_preset(width, height, fps)
+            maxrate = _h264_quality_mode_maxrate_kbps(width, height, fps)
+            gop_size = _h264_quality_mode_gop_frames(fps)
+            if _h264_uses_strict_cbr_4k120(width, height, fps):
+                # CRF+VBV has no average-rate target and showed 545 Mbit/s in
+                # MediaInfo. Switch 4K120 to real CBR with a one-second VBV,
+                # disable MB-tree (the source has no useful temporal reuse),
+                # and keep variance AQ to reduce frame-to-frame quality swings.
+                bitrate = VIDEO_H264_4K120_CBR_BITRATE_KBPS
+                x264_params = (
+                    f"keyint={gop_size}:min-keyint={gop_size}:scenecut=0:"
+                    "bframes=0:aq-mode=1:mbtree=0:vbv-init=0.5:"
+                    "nal-hrd=cbr:force-cfr=1"
+                )
+                return [
+                    "-c:v", "libx264", "-preset", preset, "-threads", "0",
+                    "-b:v", f"{bitrate}k", "-minrate", f"{bitrate}k",
+                    "-maxrate", f"{bitrate}k",
+                    "-bufsize", f"{VIDEO_H264_4K120_CBR_BUFFER_KBPS}k",
+                    "-g", str(gop_size), "-bf", "0",
+                    "-x264-params", x264_params, *format_args,
+                ]
+            x264_params = (
+                f"keyint={gop_size}:min-keyint={gop_size}:scenecut=0:"
+                "bframes=0:aq-mode=1:vbv-init=0.9"
+            )
             return [
-                "-c:v", "libx264", "-preset", "ultrafast", "-threads", "0",
-                "-qp", qp, "-g", "1", "-bf", "0",
-                "-x264-params", "keyint=1:min-keyint=1:scenecut=0:bframes=0:aq-mode=0",
+                "-c:v", "libx264", "-preset", preset, "-threads", "0",
+                "-crf", qp, "-maxrate", f"{maxrate}k",
+                "-bufsize", f"{VIDEO_H264_QUALITY_MODE_VBV_BUFFER_KBPS}k",
+                "-g", str(gop_size), "-bf", "0",
+                "-x264-params", x264_params,
                 *format_args,
             ]
         if encoder == "libx265":
             # CPU fallback mirrors the HEVC NVENC quality strategy: all-I
-            # frames, no AQ/B-frames, CRF 20 with a 200 Mbit/s VBV ceiling.
+            # frames, no AQ/B-frames, CRF 20 and the same 500 Mbit/s ceiling.
+            # Use a one-second VBV buffer with 50% initial fullness to limit
+            # startup bursts on short, noise-heavy exports.
             maxrate = _hevc_quality_mode_maxrate_kbps(width, height, fps)
             params = (
                 "log-level=error:pools=8:frame-threads=4:"
                 "keyint=1:min-keyint=1:scenecut=0:bframes=0:aq-mode=0:"
-                f"vbv-maxrate={maxrate}:vbv-bufsize={maxrate * 2}"
+                f"vbv-maxrate={maxrate}:vbv-bufsize={maxrate}:vbv-init=0.5"
             )
             return [
                 "-c:v", "libx265", "-preset", "ultrafast", "-threads", "0",
@@ -3422,8 +3755,12 @@ def _video_encoder_arguments(
             *common_rate,
         ]
     if encoder == "libx264":
+        # Use a more compression-efficient preset for offline 4K120 exports.
+        # This reduces visible artifacts at the same bitrate; the trade-off is
+        # increased CPU time, not lost output frames or a changed output FPS.
+        preset = _libx264_cpu_preset(width, height, fps)
         return [
-            "-c:v", "libx264", "-preset", "ultrafast", "-threads", "0",
+            "-c:v", "libx264", "-preset", preset, "-threads", "0",
             *common_rate,
         ]
     if encoder == "libx265":
@@ -3472,14 +3809,14 @@ def encode_random_h264_video(
     bitrate_kbps = int(bitrate_kbps)
     if bitrate_kbps <= 0:
         raise ValueError("Video bitrate must be a positive value.")
+    bitrate_kbps = _video_bitrate_for_resolution(width, height, bitrate_kbps)
     pixel_size = int(pixel_size)
     if not 1 <= pixel_size <= 32:
         raise ValueError("Pixel size must be between 1x1 and 32x32.")
-    quality_mode = pixel_size == 1
+    quality_mode = _random_video_uses_quality_mode(pixel_size, width, height)
     if not 1 <= depth <= 24:
         raise ValueError("Color depth must be between 1 and 24 bits.")
-    if width <= 0 or height <= 0 or width * height > VIDEO_MAX_PIXELS:
-        raise ValueError("Video dimensions must be positive and within the 4K pixel limit.")
+    validate_video_dimensions(width, height, video_codec)
     if not 0 <= float(rotation_degrees) <= VIDEO_MAX_ROTATION_DEGREES:
         raise ValueError("Rotation angle must be between 0 and 720 degrees.")
     if str(rotation_direction) not in ("Clockwise", "Counterclockwise"):
@@ -3533,7 +3870,14 @@ def encode_random_h264_video(
         cancel_control.check()
 
     # Quality mode must be probed with its exact rate-control mode before export.
-    encoder_info = select_video_encoder(video_codec, quality_mode=quality_mode)
+    encoder_info = select_video_encoder(
+        video_codec, quality_mode=quality_mode,
+        encoder_mode="CPU" if requested_backend == "Cpu" else "Automatic",
+    )
+    if not quality_mode:
+        bitrate_kbps = _random_pixel_cpu_h264_bitrate_kbps(
+            pixel_size, encoder_info, bitrate_kbps
+        )
     ffmpeg_exe = encoder_info["ffmpeg"]
     command = [
         ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
@@ -3604,7 +3948,7 @@ def encode_random_h264_video(
                         apply_screen_effect_to_rgb_array(frame, screen_effect)
                         for frame in frames
                     ], axis=0)
-                process.stdin.write(np.ascontiguousarray(frames).tobytes())
+                _write_all_to_pipe(process.stdin, np.ascontiguousarray(frames).tobytes())
                 if progress_callback:
                     progress_callback(first_frame + batch_count)
         else:
@@ -3620,7 +3964,7 @@ def encode_random_h264_video(
                 frame_bytes = np.ascontiguousarray(frame).tobytes()
                 if cancel_control is not None:
                     cancel_control.check()
-                process.stdin.write(frame_bytes)
+                _write_all_to_pipe(process.stdin, frame_bytes)
                 if progress_callback and (
                     frame_number % 5 == 0 or frame_number == total_frames
                 ):
@@ -3651,13 +3995,19 @@ def encode_random_h264_video(
             "quality_mode": quality_mode,
             "rate_control": (
                 (
-                    f"NVENC VBR-CQ {VIDEO_QUALITY_MODE_QP} (intra-only)"
+                    f"NVENC CBR {VIDEO_H264_4K120_CBR_BITRATE_KBPS / 1000:g} Mbit/s, long GOP"
+                    if encoder_info["encoder"] == "h264_nvenc" and _h264_uses_strict_cbr_4k120(width, height, fps) else
+                    f"NVENC VBR-CQ {VIDEO_QUALITY_MODE_QP}, max {_h264_quality_mode_maxrate_kbps(width, height, fps) / 1000:g} Mbit/s, long GOP"
                     if encoder_info["encoder"] == "h264_nvenc" else
-                    f"NVENC VBR-CQ {VIDEO_HEVC_QUALITY_MODE_CQ}, max {VIDEO_HEVC_QUALITY_MODE_MAXRATE_KBPS // 1000} Mbit/s (intra-only)"
+                    f"NVENC VBR-CQ {VIDEO_HEVC_QUALITY_MODE_CQ}, max {_hevc_quality_mode_maxrate_kbps(width, height, fps) / 1000:g} Mbit/s (intra-only)"
                     if encoder_info["encoder"] == "hevc_nvenc" else
+                    f"CPU CBR {VIDEO_H264_4K120_CBR_BITRATE_KBPS / 1000:g} Mbit/s, long GOP"
+                    if encoder_info["encoder"] == "libx264" and _h264_uses_strict_cbr_4k120(width, height, fps) else
+                    f"CPU CRF {VIDEO_QUALITY_MODE_QP}, max {_h264_quality_mode_maxrate_kbps(width, height, fps) / 1000:g} Mbit/s, long GOP"
+                    if encoder_info["encoder"] == "libx264" else
                     f"CPU CRF {VIDEO_HEVC_QUALITY_MODE_CQ}, max {_hevc_quality_mode_maxrate_kbps(width, height, fps) / 1000:g} Mbit/s (intra-only)"
                     if encoder_info["encoder"] == "libx265" else
-                    f"Constant QP {VIDEO_QUALITY_MODE_QP}"
+                    "Constrained constant-quality mode"
                 ) if quality_mode else
                 f"Fixed target {bitrate_kbps // 1000} Mbit/s"
             ),
@@ -3827,8 +4177,8 @@ def encode_rotating_image_h264_video(
         raise ValueError("Rotation direction must be Clockwise or Counterclockwise.")
     image = source_image.convert("RGB")
     width, height = image.size
-    if width * height > VIDEO_MAX_PIXELS:
-        raise ValueError("H.265 video export is limited to 8,294,400 pixels per frame.")
+    validate_video_dimensions(width, height, video_codec)
+    bitrate_kbps = _video_bitrate_for_resolution(width, height, bitrate_kbps)
 
     requested_backend = str(compute_backend).strip().capitalize()
     if requested_backend not in ("Automatic", "Cpu", "Gpu"):
@@ -3849,7 +4199,10 @@ def encode_rotating_image_h264_video(
     total_frames = duration_seconds * fps
     if cancel_control is not None:
         cancel_control.check()
-    encoder_info = select_video_encoder(video_codec)
+    encoder_info = select_video_encoder(
+        video_codec,
+        encoder_mode="CPU" if requested_backend == "Cpu" else "Automatic",
+    )
     if selected_backend == "CPU":
         result = _encode_rotating_still_with_ffmpeg(
             output_path, image, duration_seconds, fps, bitrate_kbps,
@@ -3891,7 +4244,7 @@ def encode_rotating_image_h264_video(
             )
             if cancel_control is not None:
                 cancel_control.check()
-            process.stdin.write(rotated.tobytes())
+            _write_all_to_pipe(process.stdin, rotated.tobytes())
             if progress_callback:
                 progress_callback(first_frame + batch_count)
         process.stdin.close()
@@ -3942,6 +4295,7 @@ def _encode_rotating_still_with_ffmpeg(
 ):
     """Loop a still RGB image inside FFmpeg, rotate it and encode the chosen codec."""
     width, height = image.size
+    bitrate_kbps = _video_bitrate_for_resolution(width, height, bitrate_kbps)
     total_frames = int(duration_seconds) * int(fps)
     if cancel_control is not None:
         cancel_control.check()
@@ -4061,12 +4415,12 @@ def encode_fractal_zoom_animation(
     """Render an H.264 or H.265 zoom journey through the current fractal viewport."""
     width, height, depth = int(width), int(height), int(depth)
     duration_seconds, fps = int(duration_seconds), int(fps)
+    bitrate_kbps = _video_bitrate_for_resolution(width, height, bitrate_kbps)
     if not VIDEO_MIN_SECONDS <= duration_seconds <= VIDEO_MAX_SECONDS:
         raise ValueError("Animation duration must be between 1 and 60 seconds.")
     if fps not in VIDEO_FPS_OPTIONS:
         raise ValueError("Animation frame rate must be 30, 60 or 120 FPS.")
-    if width * height > VIDEO_MAX_PIXELS:
-        raise ValueError("Fractal animation video is limited to 8,294,400 pixels per frame (4K).")
+    validate_video_dimensions(width, height, video_codec)
     if not isinstance(start_view_state, dict):
         raise ValueError("Generate or load a fractal before creating an animation.")
     if not 1.0 < float(zoom_factor) <= 10000.0:
@@ -4099,7 +4453,10 @@ def encode_fractal_zoom_animation(
     total_frames = duration_seconds * fps
     if cancel_control is not None:
         cancel_control.check()
-    encoder_info = select_video_encoder(video_codec)
+    encoder_info = select_video_encoder(
+        video_codec,
+        encoder_mode="CPU" if str(rendering_mode).strip().capitalize() == "Cpu" else "Automatic",
+    )
     ffmpeg_exe = encoder_info["ffmpeg"]
 
     gpu_rotation = backend == "GPU"
@@ -4143,12 +4500,12 @@ def encode_fractal_zoom_animation(
                 )[0]
                 if cancel_control is not None:
                     cancel_control.check()
-                process.stdin.write(rotated.tobytes())
+                _write_all_to_pipe(process.stdin, rotated.tobytes())
             else:
                 # FFmpeg performs rotation in its threaded filter graph on the CPU path.
                 if cancel_control is not None:
                     cancel_control.check()
-                process.stdin.write(frame.tobytes())
+                _write_all_to_pipe(process.stdin, frame.tobytes())
             if progress_callback and ((frame_number + 1) % 2 == 0 or frame_number + 1 == total_frames):
                 progress_callback(frame_number + 1)
         process.stdin.close()
@@ -4911,6 +5268,20 @@ class RandomPixelGenerator:
         )
         self.apply_effect_button.pack(side="left", padx=(0, 4))
 
+        # Explain the special 1x1 random-video limit only when it applies.
+        # This is separate from the shared resolution selector so high-resolution
+        # random images/PNGs and all fractal work remain available.
+        self.random_video_resolution_warning = ttk.Label(
+            settings_frame,
+            text="",
+            justify="left",
+            wraplength=1100,
+        )
+        self.random_video_resolution_warning.grid(
+            row=2, column=0, columnspan=16, sticky="w", pady=(5, 0)
+        )
+        self.random_video_resolution_warning.grid_remove()
+
         # Keep duration and frame-rate controls close together. Both sliders
         # use identical track thickness and thumb dimensions so their tracks
         # line up vertically. The duration slider is half its former length.
@@ -5156,10 +5527,6 @@ class RandomPixelGenerator:
             label="Edit Color Palettes...", command=self.open_palette_editor
         )
         self.fractal_tools_menu.add_separator()
-        self.fractal_tools_menu.add_command(
-            label="Batch Generate 100 / 1,000 Fractals...",
-            command=self.open_batch_generation_dialog,
-        )
         self.fractal_tools_menu.add_command(
             label="Fractal Animation Studio...",
             command=self.open_fractal_animation_studio,
@@ -5730,6 +6097,9 @@ class RandomPixelGenerator:
         pixel_size = int(self.pixel_size_var.get())
         self.pixel_size_label_var.set(f"{pixel_size}×{pixel_size}")
         self._refresh_image_preview()
+        # The random-video 1x1 resolution restriction changes immediately
+        # with the slider; fractal exports are deliberately unaffected.
+        self._update_random_video_resolution_restriction_ui()
 
     def _on_screen_effect_apply(self):
         """Apply the chosen effect to the preview and all subsequent exports."""
@@ -6216,29 +6586,75 @@ class RandomPixelGenerator:
             return
 
         source_type = "fractal" if self.current_image_type == "fractal" else "random"
+        width, height = self.image.size
+        if source_type == "fractal":
+            messagebox.showinfo(
+                "Use Fractal Animation Studio",
+                self._current_video_export_restriction_message(),
+            )
+            return
+        pixel_size_for_export = int(self.pixel_size_var.get())
+        random_limit_message = random_video_export_resolution_limit_message(
+            source_type, pixel_size_for_export, width, height
+        )
+        if random_limit_message:
+            messagebox.showwarning("1×1 Random Video Resolution Limit", random_limit_message)
+            return
+        video_codec = self.video_codec_var.get()
+        try:
+            validate_video_dimensions(width, height, video_codec)
+        except ValueError as exc:
+            messagebox.showerror("Video resolution too large", str(exc))
+            return
         source_image = (
             self.image.copy().convert("RGB") if source_type == "fractal" else None
         )
-        width, height = self.image.size
-        if width * height > VIDEO_MAX_PIXELS:
-            messagebox.showerror(
-                "Video resolution too large",
-                "Video export is limited to 8,294,400 pixels per frame "
-                "(up to 3840 × 2160 / 4K). Reduce the selected width or height.",
-            )
-            return
 
         duration_seconds = int(self.duration_var.get())
         fps = self._get_selected_fps()
-        video_codec = self.video_codec_var.get()
-        bitrate_kbps = VIDEO_DEFAULT_BITRATE_KBPS
+        export_pixel_size = int(self.pixel_size_var.get()) if source_type == "random" else 1
+        bitrate_kbps = _video_bitrate_for_resolution(
+            width, height, VIDEO_DEFAULT_BITRATE_KBPS
+        )
+        if (
+            source_type == "random" and 2 <= export_pixel_size <= 32
+            and normalize_video_codec(video_codec) == "h264"
+        ):
+            # Resolve the same encoder mode as the worker so the filename and
+            # UI rate description match the actual command line.
+            encoder_mode = (
+                "CPU" if str(self.rendering_mode_var.get()).strip().capitalize() == "Cpu"
+                else "Automatic"
+            )
+            try:
+                profile_encoder = select_video_encoder(
+                    video_codec, quality_mode=False, encoder_mode=encoder_mode
+                )
+            except Exception as exc:
+                messagebox.showerror("Video encoder unavailable", str(exc))
+                return
+            bitrate_kbps = _random_pixel_cpu_h264_bitrate_kbps(
+                export_pixel_size, profile_encoder, bitrate_kbps
+            )
         rotation_degrees = int(self.rotation_degrees_var.get())
         rotation_direction = self.rotation_direction_var.get()
         total_frames = fps * duration_seconds
         source_label = "fractal_snapshot" if source_type == "fractal" else "random_images"
-        export_pixel_size = int(self.pixel_size_var.get()) if source_type == "random" else 1
-        quality_mode = source_type == "random" and export_pixel_size == 1
-        rate_label = f"quality_qp{VIDEO_QUALITY_MODE_QP}" if quality_mode else "200mbit"
+        quality_mode = (
+            source_type == "random"
+            and _random_video_uses_quality_mode(export_pixel_size, width, height)
+        )
+        if quality_mode:
+            if normalize_video_codec(video_codec) == "h264":
+                rate_label = (
+                    f"cbr{VIDEO_H264_4K120_CBR_BITRATE_KBPS // 1000}mbit"
+                    if _h264_uses_strict_cbr_4k120(width, height, fps)
+                    else f"quality{VIDEO_QUALITY_MODE_QP}_max{_h264_quality_mode_maxrate_kbps(width, height, fps) // 1000}mbit"
+                )
+            else:
+                rate_label = f"quality_cq{VIDEO_HEVC_QUALITY_MODE_CQ}"
+        else:
+            rate_label = f"{bitrate_kbps // 1000}mbit"
         default_name = (
             f"{source_label}_{width}x{height}_{duration_seconds}s_{fps}fps_"
             f"{normalize_video_codec(video_codec)}_{rate_label}_"
@@ -6262,7 +6678,7 @@ class RandomPixelGenerator:
         self.current_video_frames = total_frames
         self.current_video_duration = duration_seconds
         self.current_video_codec = video_codec
-        self.current_video_bitrate_kbps = VIDEO_DEFAULT_BITRATE_KBPS
+        self.current_video_bitrate_kbps = bitrate_kbps
         self.current_video_quality_mode = quality_mode
         self.progress.configure(maximum=total_frames, value=0)
         self.progress.pack(fill="x", padx=12, pady=(0, 5))
@@ -6279,10 +6695,17 @@ class RandomPixelGenerator:
             export_pixel_size = 1
             export_bilinear = False
             source_description = "the current fractal image"
-        rate_description = (
-            f"constant-quality QP {VIDEO_QUALITY_MODE_QP} (bitrate varies)"
-            if quality_mode else f"fixed target {VIDEO_DEFAULT_BITRATE_KBPS // 1000} Mbit/s"
-        )
+        if quality_mode:
+            quality_maxrate = (
+                _h264_quality_mode_maxrate_kbps(width, height, fps)
+                if normalize_video_codec(video_codec) == "h264"
+                else _hevc_quality_mode_maxrate_kbps(width, height, fps)
+            )
+            rate_description = (
+                f"constrained quality (max {quality_maxrate // 1000} Mbit/s)"
+            )
+        else:
+            rate_description = f"fixed target {bitrate_kbps // 1000} Mbit/s"
         selected_generator, selected_seed = self._selected_random_settings()
         self.status_var.set(
             f"Exporting {source_description} as {video_codec}: {width} × {height}, "
@@ -6574,9 +6997,9 @@ class RandomPixelGenerator:
                     completion_note = "\n\n" + "\n\n".join(notes) if notes else ""
                     quality_mode = bool(info.get("quality_mode", getattr(self, "current_video_quality_mode", False)))
                     rate_description = (
-                        f"Rate control: {info.get('rate_control', f'Constant QP {VIDEO_QUALITY_MODE_QP}')} (bitrate varies)\n"
+                        f"Rate control: {info.get('rate_control', 'Constrained constant-quality mode')}\n"
                         if quality_mode else
-                        f"Target bitrate: {VIDEO_DEFAULT_BITRATE_KBPS // 1000} Mbit/s\n"
+                        f"Target bitrate: {self.current_video_bitrate_kbps // 1000} Mbit/s\n"
                     )
                     messagebox.showinfo(
                         f"{codec_label} video export complete",
@@ -7328,7 +7751,10 @@ class RandomPixelGenerator:
             animation_format_frame, textvariable=animation_codec_var,
             values=VIDEO_CODEC_OPTIONS, width=14, state="readonly",
         ).pack(side="left", padx=(0, 12))
-        ttk.Label(window, text=f"MP4 output resolution: {self.base_image.width} × {self.base_image.height}\nMP4 target bitrate: {VIDEO_DEFAULT_BITRATE_KBPS // 1000} Mbit/s\nRenderer: {self.rendering_mode_var.get()}\nThe animation smoothly zooms toward the selected target while rotating.", justify="left").grid(row=9, column=0, columnspan=2, sticky="w", padx=14, pady=8)
+        animation_target_bitrate = _video_bitrate_for_resolution(
+            self.base_image.width, self.base_image.height, VIDEO_DEFAULT_BITRATE_KBPS
+        )
+        ttk.Label(window, text=f"MP4 output resolution: {self.base_image.width} × {self.base_image.height}\nMP4 target bitrate: {animation_target_bitrate // 1000} Mbit/s\nRenderer: {self.rendering_mode_var.get()}\nThe animation smoothly zooms toward the selected target while rotating.", justify="left").grid(row=9, column=0, columnspan=2, sticky="w", padx=14, pady=8)
         ttk.Label(window, text="GIF resolution:").grid(row=10, column=0, sticky="w", padx=14, pady=5)
         ttk.Combobox(
             window,
@@ -7353,7 +7779,6 @@ class RandomPixelGenerator:
                 rotation_degrees = int(rotation_var.get())
                 rotation_direction = rotation_direction_var.get()
                 animation_codec = animation_codec_var.get()
-                animation_bitrate_kbps = VIDEO_DEFAULT_BITRATE_KBPS
                 if not 1 <= duration <= 60 or fps not in VIDEO_FPS_OPTIONS or not 1 < zoom <= 10000:
                     raise ValueError("Check duration, frame rate and zoom factor.")
                 if not 0 <= rotation_degrees <= VIDEO_MAX_ROTATION_DEGREES or rotation_direction not in ("Clockwise", "Counterclockwise"):
@@ -7363,8 +7788,10 @@ class RandomPixelGenerator:
                 width, height, depth, pixel_size = self.read_settings()
                 if width is None:
                     return
-                if width * height > VIDEO_MAX_PIXELS:
-                    raise ValueError("Animation export is limited to 4K (8,294,400 pixels per frame). Choose a smaller resolution.")
+                validate_video_dimensions(width, height, animation_codec)
+                animation_bitrate_kbps = _video_bitrate_for_resolution(
+                    width, height, VIDEO_DEFAULT_BITRATE_KBPS
+                )
                 filename = (
                     f"{self.current_fractal_type.lower().replace(' ', '_')}_zoom_{zoom:g}x_"
                     f"rotate_{rotation_degrees}_{rotation_direction.lower()}_"
@@ -7703,6 +8130,58 @@ class RandomPixelGenerator:
             pass
         self.root.after(100, self._poll_animation_result)
 
+    def _current_random_video_resolution_limit_message(self):
+        """Return the active random 1x1 video-export warning, if any."""
+        source_type = getattr(self, "current_image_type", "random")
+        pixel_size_var = getattr(self, "pixel_size_var", None)
+        try:
+            pixel_size = int(pixel_size_var.get()) if pixel_size_var is not None else 1
+        except (TypeError, ValueError, tk.TclError):
+            pixel_size = 1
+
+        current_image = getattr(self, "base_image", None) or getattr(self, "image", None)
+        if current_image is not None and hasattr(current_image, "size"):
+            width, height = current_image.size
+        else:
+            try:
+                width = int(self.width_var.get())
+                height = int(self.height_var.get())
+            except (AttributeError, TypeError, ValueError, tk.TclError):
+                return None
+        return random_video_export_resolution_limit_message(
+            source_type, pixel_size, width, height
+        )
+
+    def _current_video_export_restriction_message(self):
+        """Return the reason standard video export is unavailable, if any."""
+        if getattr(self, "current_image_type", "random") == "fractal":
+            return (
+                "Export Video is disabled in Fractal Render mode because it would "
+                "only repeat a static fractal image. For animated fractal videos, "
+                "open Fractal Tools → Fractal Animation Studio."
+            )
+        return self._current_random_video_resolution_limit_message()
+
+    def _update_random_video_resolution_restriction_ui(self, busy=None):
+        """Refresh the video-export warning and button state for current mode."""
+        message = self._current_video_export_restriction_message()
+        restricted = bool(message)
+        if busy is None:
+            busy = any(bool(getattr(self, name, False)) for name in (
+                "is_generating", "is_exporting_video", "is_exporting_gif",
+                "is_batch_generating", "is_exporting_animation",
+            ))
+        if hasattr(self, "video_button"):
+            self.video_button.configure(
+                state="disabled" if busy or restricted else "normal"
+            )
+        if hasattr(self, "random_video_resolution_warning"):
+            if restricted:
+                self.random_video_resolution_warning.configure(text=message)
+                self.random_video_resolution_warning.grid()
+            else:
+                self.random_video_resolution_warning.grid_remove()
+
     def _set_action_buttons(self):
         busy = (self.is_generating or self.is_exporting_video or self.is_exporting_gif
                 or self.is_batch_generating or self.is_exporting_animation)
@@ -7714,7 +8193,7 @@ class RandomPixelGenerator:
             self.reset_view_button.configure(
                 state="normal" if self.current_image_type == "fractal" and self.current_fractal_view_state and not busy else "disabled"
             )
-        self.video_button.configure(state="disabled" if busy else "normal")
+        self._update_random_video_resolution_restriction_ui(busy=busy)
         export_active = bool(self.is_exporting_video or self.is_exporting_animation)
         if export_active:
             if not self.cancel_video_button.winfo_manager():
@@ -7755,12 +8234,24 @@ class RandomPixelGenerator:
 
         canvas_width = max(1, self.canvas.winfo_width())
         canvas_height = max(1, self.canvas.winfo_height())
-        preview = self.image.copy()
-        preview.thumbnail(
-            (max(1, canvas_width - 20), max(1, canvas_height - 20)),
-            Image.Resampling.NEAREST,
+        max_width = max(1, canvas_width - 20)
+        max_height = max(1, canvas_height - 20)
+        image_width, image_height = self.image.size
+        scale = min(1.0, max_width / image_width, max_height / image_height)
+        preview_size = (
+            min(max_width, max(1, int(round(image_width * scale)))),
+            min(max_height, max(1, int(round(image_height * scale)))),
         )
-        self.preview_photo = ImageTk.PhotoImage(preview.convert("RGB"))
+        # Resize directly from the source image. The former copy()+thumbnail()
+        # path duplicated the entire 4K/8K frame before making a small preview.
+        preview = (
+            self.image
+            if preview_size == self.image.size
+            else self.image.resize(preview_size, Image.Resampling.NEAREST)
+        )
+        if preview.mode != "RGB":
+            preview = preview.convert("RGB")
+        self.preview_photo = ImageTk.PhotoImage(preview)
         self.canvas.delete("all")
         left = (canvas_width - preview.width) // 2
         top = (canvas_height - preview.height) // 2
