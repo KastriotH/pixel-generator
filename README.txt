@@ -54,7 +54,7 @@ Features
 - Fractal Animation Studio GIF export includes a dedicated resolution dropdown with exactly the same 13 presets as the normal GIF exporter; its selected resolution is applied to the actual fractal rendering and every saved GIF frame
 - Fractal Animation Studio GIFs use the standard GIF timing: 30 FPS and 1–30 seconds, regardless of the MP4 frame-rate selector; a shared palette is sampled from the animation to keep colors stable
 - Video codec selector offers H.264/AVC and H.265/HEVC. H.265/HEVC is the default to preserve the previous export behavior.
-- Bitrate-controlled H.264/AVC and H.265/HEVC exports use a fixed 200 Mbit/s target. Fresh random-image video at 1×1 automatically switches to codec-specific Constant Quality Mode. H.264 NVENC uses VBR-CQ 12; H.265 NVENC uses VBR-CQ 20 with a 200 Mbit/s ceiling. The CPU H.264 fallback uses QP 12; the CPU H.265 fallback uses CRF 20 with a 200 Mbit/s VBV ceiling. Both codecs encode 1×1 frames as intra-only.
+- Bitrate-controlled H.264/AVC and H.265/HEVC exports use resolution-based fixed targets. Fresh random-image video at 1×1 uses constrained quality mode: H.264 NVENC VBR-CQ 12 and CPU x264 CRF 12 share a 500 Mbit/s ceiling at every resolution; H.265 uses VBR-CQ/CRF 20 with the same 500 Mbit/s maximum-bitrate ceiling at every resolution. Both codecs encode 1×1 frames as intra-only.
 - H.264/AVC prefers NVIDIA h264_nvenc and falls back to CPU libx264 when NVENC is unavailable; H.265/HEVC prefers NVIDIA hevc_nvenc and falls back to CPU libx265. Each codec has an independent runtime encoder probe and fallback cache.
 - OpenCL accelerates random-frame generation and image rotation; NVENC accelerates video compression when available. If NVENC cannot initialize, CPU software encoding remains available.
 - Animated GIF export button follows Export Video; the color-depth selector is followed by the Screen effect dropdown and Apply Effect button
@@ -73,7 +73,7 @@ Features
 - The codec is selectable in the main video controls and Fractal Animation Studio; H.265/HEVC remains the default
 - FFmpeg child console windows are suppressed on Windows
 - Video export streams frames to FFmpeg to limit memory use
-- Video resolution limit: 8,294,400 pixels per frame (up to 3840 × 2160)
+- Video resolution limits depend on codec: H.264/AVC remains limited to 8,294,400 pixels per frame (up to 3840 × 2160 / 4K UHD); H.265/HEVC supports up to 35,651,584 pixels per frame (including 7680 × 4320 / 8K UHD, subject to the selected encoder and frame-rate limits)
 
 Memory note
 -----------
@@ -96,17 +96,18 @@ EXE has not been compiled or tested here.
 
 Video rate-control note
 ------------------------
-Normal H.264/AVC and H.265/HEVC exports use a fixed 200 Mbit/s target. Random
-image video at pixel size 1×1 automatically switches to Constant Quality Mode
+Random image video at pixel size 1×1 uses constrained constant-quality mode,
 because independent full-resolution random pixels are difficult to compress
-under a fixed bitrate without losing contrast and detail. H.264 NVENC uses
-VBR-CQ 12 for stability on Windows. H.265 uses VBR-CQ 20 with a 200 Mbit/s
-maximum, while the CPU libx265 fallback uses CRF 20 and a 200 Mbit/s VBV
-ceiling. This prevents H.265 1×1 exports from reaching multi-gigabit rates and
-reduces file size and playback load. H.264 Quality Mode remains uncapped.
-Pixel sizes 2×2 through 32×32, fractal snapshots and Fractal Animation Studio
-continue to use the 200 Mbit/s target. Actual bitrate in target mode can vary
-with frame complexity and encoder rate control.
+under a low fixed bitrate without losing contrast and detail. H.264 NVENC uses
+VBR-CQ 12 with a VBV ceiling of 500 Mbit/s at all output resolutions. The
+CPU libx264 path uses CRF 12 with the same VBV ceiling; CRF is
+used instead of CQP because x264 ignores VBV when constant-QP mode is selected.
+This reduces the previous multi-gigabit H.264 output while retaining a
+quality-driven encoder mode. H.265 continues to use VBR-CQ/CRF 20 with its
+a shared 500 Mbit/s maximum-rate ceiling. Pixel sizes 2×2 through
+32×32, fractal snapshots and Fractal Animation Studio continue to use their
+resolution-based fixed bitrate targets. Actual output bitrate may be below
+the ceiling, depending on content complexity and the encoder.
 
 GIF frame handling
 ------------------
@@ -211,10 +212,10 @@ H.264 / H.265 video encoding
 - Normal target-bitrate exports use a fixed 200 Mbit/s target; the bitrate selector has been removed from both video dialogs.
 - Random-image video at 1×1 uses Constant Quality Mode automatically; other random pixel sizes and fractal exports retain the 200 Mbit/s target.
 - H.264 probes h264_nvenc and falls back to CPU libx264. H.265 probes hevc_nvenc and falls back to CPU libx265. The two encoder capability results are cached independently.
-- NVENC is selected only after FFmpeg successfully encodes an eight-frame 256 × 256 quality-mode probe. H.264 NVENC quality mode uses VBR-CQ 12 (`-rc vbr -cq 12 -b:v 0`) to avoid a Windows H.264 constant-QP crash observed on some driver/FFmpeg combinations. H.265 NVENC quality mode uses VBR-CQ 20, intra-only GOP, no B-frames/AQ/lookahead, and a 200 Mbit/s target/maximum. CPU H.264 uses QP 12 all-intra; CPU H.265 uses CRF 20 all-intra with a 200 Mbit/s VBV ceiling.
+- NVENC is selected only after FFmpeg successfully encodes an eight-frame 256 × 256 quality-mode probe. H.264 NVENC quality mode uses VBR-CQ 12 (`-b:v 0`) with a 500 Mbit/s ceiling at every resolution, intra-only GOP, no B-frames/AQ/lookahead. CPU H.264 uses CRF 12 with the matching VBV ceiling; CRF is required because x264 ignores VBV in CQP mode. H.265 NVENC quality mode uses VBR-CQ 20 with a 500 Mbit/s ceiling and a one-second VBV buffer; CPU H.265 uses CRF 20 with the matching VBV maximum and 50% initial fullness.
 - The app searches for a system FFmpeg on PATH first, then the imageio-ffmpeg bundled executable. This permits a system build with NVIDIA NVENC support to be used when the bundled FFmpeg does not contain it.
 - NVENC hardware encoding is independent of OpenCL frame generation and rotation. OpenCL prepares the frames; NVENC performs H.264/H.265 compression. If NVENC fails its runtime probe, the matching libx264/libx265 CPU encoder is selected.
-- Normal exports use the fixed 200 Mbit/s target. H.265 1×1 Quality Mode is capped at 200 Mbit/s to avoid multi-gigabit 120 FPS files that can be difficult for desktop players. H.264 1×1 VBR-CQ remains uncapped. Actual bitrates can vary with content and encoder rate control.
+- Normal exports use the resolution-based fixed bitrate target. Both H.264 and H.265 1×1 constrained-quality modes are capped at 500 Mbit/s at every resolution. The output can be lower than the ceiling depending on content and encoder rate control.
 - If FFmpeg exits while frames are being streamed, the error dialog now includes the FFmpeg exit code and captured encoder diagnostic instead of only showing `[Errno 32] Broken pipe`.
 - To obtain NVENC when the bundled imageio-ffmpeg build lacks it, install a current FFmpeg build with h264_nvenc and/or hevc_nvenc enabled and make sure its ffmpeg.exe is available on PATH. The app tests the requested codec before using it.
 
@@ -225,8 +226,9 @@ H.264 random-image exports in 1x1 Quality Mode now use intra-only encoding: each
 source frame is encoded independently instead of using inter-frame prediction.
 The NVENC VBR-CQ 12 path disables B-frames, lookahead, spatial AQ and temporal AQ
 to avoid temporal/perceptual quantization changes on completely independent
-random-noise frames. The libx264 CPU fallback uses QP 12, one I-frame per source
-frame, no B-frames and AQ disabled. The H.265 Quality Mode path is unchanged.
+random-noise frames. The libx264 CPU fallback uses CRF 12 with a resolution-based VBV ceiling,
+one I-frame per source frame, no B-frames and AQ disabled. The H.265 Quality
+Mode path is unchanged.
 This intentionally favors consistent frame appearance over compression
 efficiency; all-intra random-noise videos can be larger than inter-frame video.
 The NVENC hardware path must still be confirmed on a PC with a supported NVIDIA
@@ -241,7 +243,8 @@ no lookahead, and spatial/temporal adaptive quantization disabled. The reason is
 that every 1x1 random frame is a new independent noise pattern: inter-frame
 prediction and adaptive temporal decisions are not useful and can create visible
 frame-to-frame changes in contrast or brightness. The libx264 CPU fallback uses
-QP 12 with one I-frame per source frame, no B-frames and AQ disabled.
+CRF 12 with a VBV ceiling, one I-frame per source frame, no B-frames and AQ
+disabled.
 
 The H.264 NVENC Quality Mode probe encodes an eight-frame sample using the
 exact production settings before choosing the hardware encoder. H.265 1×1
@@ -415,3 +418,107 @@ UI layout refinement (2026-11-28):
 - Animation/rotation/export settings are collapsed by default and can be shown
   with the dedicated toggle, leaving substantially more room for the preview.
 - Preview area is positioned above the status line and expands to fill space.
+
+Pixel-doubling performance update (2026-11-28)
+- Optimized nearest-neighbour pixel doubling for RGB, RGBA, and grayscale images using Pillow's native affine sampling and integer nearest-neighbour enlargement.
+- The new path preserves the exact previous pixel-block sampling pattern, including odd image dimensions and all supported block sizes from 2x2 through 32x32.
+- Indexed-color images retain their palette-preserving path, and bilinear filtering is unchanged.
+- Preview rendering now resizes directly from the processed image instead of cloning the full-resolution image before creating a small on-screen preview.
+- Added benchmark_pixel_doubling.py for a local 4K benchmark and test_pixel_doubling_fast_path.py for pixel-exact regression coverage.
+
+CPU H.264 4K120 quality adjustment (2026-11-28)
+------------------------------------------------
+- Diagnosed a quality-efficiency mismatch: the NVENC H.264 path uses the p5
+  quality preset, while the CPU libx264 path previously used ultrafast for all
+  resolutions and frame rates.
+- CPU H.264 now selects the fast preset for 4K UHD (3840x2160) and larger
+  exports at 120 FPS and above. This improves compression efficiency at the
+  existing bitrate/QP settings; offline export may take longer, but output FPS
+  and frame count are unchanged.
+- Other resolutions and frame rates retain the existing ultrafast CPU preset.
+- Added test_h264_4k120_cpu_quality.py for both fixed-bitrate and constrained-
+  quality CPU H.264 paths.
+
+
+Resolution-based MP4 bitrate profiles (2026-11-28)
+-------------------------------------------------
+- 1920x1080 exports use a 200 Mbit/s target.
+- 3840x2160 exports use a 300 Mbit/s target.
+- The targets are unchanged at 30, 60, and 120 FPS and are shared by CPU
+  software encoding and NVIDIA NVENC.
+- The profiles apply to random-video, rotating-image, and Fractal Animation
+  Studio MP4 exports for both H.264 and H.265.
+- Random-video exports at 1x1 always use codec-specific constant-quality mode
+  at every resolution, because full-resolution random noise is difficult to
+  compress cleanly with fixed bitrate targets. Pixel-doubled exports (2x2 and
+  above) continue using the resolution-based fixed bitrate profiles.
+- H.265 and H.264 constant-quality modes both use a shared 500 Mbit/s VBV
+  ceiling at every resolution. H.265 uses VBR-CQ/CRF 20 with a one-second
+  VBV buffer; H.264 uses VBR-CQ/CRF 12.
+- Other custom resolutions retain their requested/default bitrate.
+- Added test_video_bitrate_profiles.py for profile and encoder-argument coverage.
+
+
+Full-resolution 1x1 constant-quality export update (2026-11-28)
+----------------------------------------------------------------
+- Random-video exports now always use the existing codec-specific constant-
+  quality mode whenever Pixel Doubling is set to 1x1, including at 1920x1080,
+  3840x2160, and larger resolutions.
+- This avoids forcing independently generated full-resolution pixels into the
+  fixed 200/300 Mbit/s bitrate profiles, which can create visible artifacts.
+- Pixel-doubled exports at 2x2 and above continue to use the fixed resolution
+  profiles: 200 Mbit/s at 1080p and 300 Mbit/s at 4K.
+- H.265 and H.264 quality-mode VBV ceilings are now both 500 Mbit/s at all
+  supported resolutions. H.265 uses a one-second VBV buffer for tighter burst
+  control; pixel-doubled exports retain the normal resolution-based profiles.
+- Filenames and status text identify the selected codec's actual quality mode.
+- Added coverage for CPU x264/x265 and NVIDIA NVENC argument generation.
+
+H.264 1x1 constrained-quality bitrate ceiling update
+----------------------------------------------------
+H.264 1x1 exports no longer use unbounded VBR-CQ/CQP. NVENC uses VBR-CQ 12
+with `-b:v 0` and a VBV maximum of 500 Mbit/s at every output resolution.
+The CPU x264 path uses CRF 12 plus the same VBV maximum;
+using CRF rather than CQP is important because x264 ignores VBV in constant-QP
+mode. Both paths remain intra-only with B-frames and adaptive quantization
+disabled. This is a quality-driven ceiling, not a promise that every export
+will average the maximum bitrate.
+
+H.264 1x1 bitrate ceiling update (2026-11-28)
+------------------------------------------------
+All 1x1 H.264 exports now use the same 500 Mbit/s constrained-quality VBV
+maximum at every output resolution and frame rate, for both CPU x264 and
+NVIDIA NVENC. Pixel-doubled exports keep their existing fixed-bitrate profiles.
+
+
+H.265 1x1 bounded-quality bitrate update (2026-11-29)
+------------------------------------------------------
+- All 1x1 H.265 exports now use a shared 500 Mbit/s maximum-rate ceiling at
+  every supported output resolution and frame rate.
+- NVENC HEVC uses VBR-CQ 20 with -b:v 0, -maxrate 500000k and a one-second
+  VBV buffer, so the ceiling is not also used as an average-bitrate target.
+- CPU x265 uses CRF 20 with vbv-maxrate=500000, vbv-bufsize=500000 and
+  vbv-init=0.5. Tiny-frame safety scaling remains enabled.
+- Non-1x1 HEVC exports retain the normal resolution-based fixed-bitrate
+  profiles; H.264 behavior is unchanged.
+- Added/updated HEVC quality-mode tests across 1080p, 1440p, 4K, 8K, and
+  30/60/120 FPS.
+
+
+## H.264 1×1 4K/120 stability and bitrate refinement (2026-11-29)
+- Raw RGB frame writes to FFmpeg now use a write-all loop. This is important for large 4K frames because an unbuffered pipe write can accept fewer bytes than requested; the previous code ignored the returned byte count and could shift rawvideo frame boundaries.
+- H.264 1×1 CPU and NVENC paths no longer force every frame to be an I-frame. They use a 10-second GOP with scene-cut insertion disabled, reducing the large bitrate spikes caused by all-I encoding.
+- CPU x264 retains CRF 12 and its 500 Mbit/s VBV maximum, with a two-second VBV buffer and variance AQ enabled to reduce quality pumping.
+- At 3840×2160/120 FPS, NVENC VBR-CQ 12 uses a 450 Mbit/s average target and a 500 Mbit/s peak ceiling. Other H.264 1×1 resolutions retain CQ mode with the shared 500 Mbit/s maximum.
+- Added regression tests for partial pipe writes, long-GOP encoder arguments, and exact 120-FPS frame counts.
+
+H.264 4K/120 1x1 rate-control adjustment (2026-11-29)
+Actual MediaInfo checks showed that 4K/120 H.264 exports averaged 545 Mbit/s on x264 and 1,008 Mbit/s on NVENC despite a 500 Mbit/s VBV declaration. The 4K/120 1x1 H.264 profile now uses explicit 500 Mbit/s CBR on both encoders, with a 500 Mbit VBV buffer and a 10-second GOP. x264 also disables MB-tree for this independent-random-frame workload and retains variance AQ. Other 1x1 resolutions retain their previous quality-driven paths; H.265 and pixel-doubled exports are unchanged.
+
+Random Pixel CPU H.264 bitrate adjustment (2026-11-29)
+
+Random Pixel video exports using 2x2 through 32x32 pixel doubling now use a
+300 Mbit/s fixed target when encoded with the CPU libx264 encoder. This is a
+targeted response to 1080p/120 FPS artifacting observed with 2x2 and 3x3
+patterns. The 1x1 constant-quality profile, NVENC H.264, H.265, and all Fractal
+Generator video exports keep their previous rate-control settings.
