@@ -6,9 +6,9 @@ Startup fix (2026-11-28): Removed unsupported `bootstyle` options from standard 
 - Save PNG, Export Video, Export GIF, Fractal Type, Reset View, and Renderer are arranged immediately to the right of Generate Random Fractal in the main action row.
 - Screen Effects and Randomness remain grouped below the action row; generation and export behavior is unchanged.
 
-### Screen effects and CRT shaders
+### Screen effects
 
-The main window includes a visible **Screen effects** dropdown in its own control row, immediately after the Renderer and Video codec selectors. Choose an effect and select **Apply Effect** to use it in the preview and supported exports. Available CRT/retro options include CRT Scanlines, Fine Scanlines, Heavy Scanlines, Soft Scanlines, Dense Scanlines, Interlaced Scanlines, RGB Scanlines, Bright Scanlines, CRT TV, CRT Monitor, Retro TV, Aperture Grille, Shadow Mask, Phosphor Glow, and VHS / Analog TV. CRT effects use OpenCL when available and fall back to CPU processing when it is not.
+The main window includes a visible **Screen effects** dropdown beside the Renderer and Video codec controls. Ordinary image effects remain available. The only CRT-style choices currently shown are **True Scanlines**, **True Scanlines 2x**, **True Scanlines 1+2**, and **True Scanlines 2+3**. Select an effect and press **Apply Effect** to use it in the preview and supported exports. All four scanline effects use OpenCL when available and fall back to matching CPU processing when it is not.
 
 ## Cosmetic layout update (2026-11-28)
 - Moved Screen Effects to the right of Pixel Doubling in the image-settings row.
@@ -105,24 +105,56 @@ The application uses PCG64DXSM exclusively. The random-generator selector and al
 - Renderer and Video codec are grouped side by side in a compact control group in the main Generate & Export row.
 - No rendering algorithms, encoder profiles, or export behavior were otherwise changed.
 
-## CRT and retro display shaders
-The Screen Shader dropdown now includes CRT Scanlines, CRT TV, CRT Monitor,
-Retro TV, Aperture Grille, Shadow Mask, Phosphor Glow, and VHS / Analog TV,
-alongside the existing screen effects. Select a shader and press **Apply Effect**
-to refresh the preview and include it in supported exports. The Shader selector
-is positioned immediately to the right of the Video codec control.
+## Current scanline effects
+The Screen effects dropdown retains the ordinary image effects plus only **True Scanlines**, **True Scanlines 2x**, **True Scanlines 1+2**, and **True Scanlines 2+3** from the former CRT/retro group. The other CRT/retro choices have been removed from the menu. All four scanline patterns use dedicated OpenCL 1.2 kernel branches when a compatible GPU is available and matching CPU fallbacks otherwise. They remain available in the shared preview and supported export paths.
 
-The fifteen CRT/retro shader effects are processed by dedicated OpenCL 1.2 kernels
-on the available OpenCL GPU, even when the main image Renderer is set to CPU.
-Video and GIF shader work is submitted in small frame batches to reduce dispatch
-overhead. If PyOpenCL, a compatible OpenCL device, or kernel compilation is
-unavailable, the application automatically uses the existing NumPy/Pillow CPU
-implementation. Non-CRT effects retain their existing CPU implementations.
-The active preview status reports whether a CRT shader used OpenCL GPU processing
-or the CPU fallback.
 
-## Additional scanline styles (2026-11-29)
-- Added Fine, Heavy, Soft, Dense, Interlaced, RGB, and Bright Scanlines as separate Screen effects.
-- All seven new variants are registered as CRT/OpenCL effects and use dedicated branches in the OpenCL 1.2 kernel.
-- Matching CPU fallback implementations are retained for systems without a usable OpenCL device.
-- Effects remain available to supported PNG, GIF, and video export pipelines through the existing Screen effects selection.
+## Screen effects menu cleanup and True Scanlines 2x (2026-11-30)
+- Removed the other CRT/retro shader choices from the Screen effects dropdown; ordinary image effects remain available.
+- Kept **True Scanlines**: rows 2, 4, 6, ... are black and alternating rows retain the image.
+- Added **True Scanlines 2x**: repeating four-row pattern of image, image, black, black.
+- Both scanline effects use dedicated OpenCL 1.2 kernel branches when a compatible GPU is available and matching CPU fallbacks otherwise.
+- Both effects continue to work through the shared preview and supported export pipelines.
+
+
+## True Scanlines 2x (2026-11-30)
+- Removed the other CRT/retro effects from the Screen effects dropdown; standard image effects remain available.
+- Kept **True Scanlines**, where every even-numbered row is black and alternate rows retain the image.
+- Added **True Scanlines 2x**, repeating two original image rows followed by two pure-black rows.
+- Both patterns have OpenCL 1.2 implementations and matching CPU fallbacks for preview and supported exports.
+
+
+## True Scanlines 1+2 (2026-11-30)
+- Added **True Scanlines 1+2** to the Screen effects dropdown.
+- Pattern repeats every three rows: preserve row 1 at its original brightness, set rows 2 and 3 to pure black, then repeat.
+- Uses an OpenCL 1.2 kernel when available and a matching CPU fallback for previews and supported exports.
+
+
+## True Scanlines 1+2 (2026-11-30)
+- Added **True Scanlines 1+2** to the Screen effects dropdown.
+- Repeating three-row pattern: preserve row 1 at its original brightness, set rows 2 and 3 to pure black, then repeat.
+- Uses an OpenCL 1.2 kernel when available and a matching CPU fallback for previews and supported exports.
+
+
+## True Scanlines 2+3 (2026-11-30)
+- Added **True Scanlines 2+3** to the existing Screen effects dropdown.
+- Repeating five-row pattern: preserve rows 1 and 2 at their original brightness, then set rows 3, 4, and 5 to pure black.
+- Uses OpenCL 1.2 when available and a matching CPU fallback for previews and supported exports.
+
+### Sequential export filenames
+
+Every accepted PNG, GIF, and MP4 export receives the next number in one shared sequence, across Random Pixel and Fractal Generator/Fractal Animation Studio exports. The counter is saved in the per-user application settings folder and continues after restarting the application. Cancelling a Save dialog does not consume a number. Examples: `random pixel-1.mp4`, `random fractal-2.gif`, `random pixel-3.png`.
+
+### Random Pixel mouse controls (2026-11-30)
+In Render Pixel mode, the mouse wheel changes pixel doubling (wheel up increases block size, wheel down decreases it). Left-click and drag pans the image; newly exposed areas are filled with fresh random pixels using the current palette or color depth. Panning follows whole pixel-doubling blocks. A compact hint for these controls appears at the bottom of the Pixel Generator preview and is hidden in Fractal mode.
+
+
+### GIF rotation fix (2026-11-30)
+- The main Random Pixel animated GIF export now honors the main Image Rotation angle and Clockwise/Counterclockwise direction controls.
+- Rotation is progressive across the GIF frames, matching the MP4 export behavior, and is applied before the selected screen effect so scanline rows remain horizontal in the final image.
+
+### Selectable GIF frame rates (2026-11-30)
+- Replaced the former fixed 30-FPS GIF timing with a visible two-position toggle switch (**25 FPS / 50 FPS**), defaulting to 25 FPS.
+- A visible pill-shaped toggle switch appears immediately after the GIF resolution menu in the main window and Fractal Animation Studio; both controls share the same selected rate.
+- Random Pixel GIF and Fractal Animation Studio GIF exports use the selected frame rate. MP4 frame-rate controls are unchanged.
+- 25 FPS uses exact 40 ms frame delays; 50 FPS uses exact 20 ms frame delays, matching GIF's 10 ms timing units and preserving exact selected whole-second durations.

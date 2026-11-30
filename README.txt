@@ -52,18 +52,19 @@ Features
 - Fractal Animation Studio applies video rotation with OpenCL when the selected fractal renderer is GPU; CPU mode continues to use FFmpeg
 - Fractal Animation Studio can also export an animated fractal GIF alongside MP4; it reuses the current fractal family, saved viewport and complex parameters, custom palette, zoom target, pixel size, applied screen effect and 0–720° rotation
 - Fractal Animation Studio GIF export includes a dedicated resolution dropdown with exactly the same 13 presets as the normal GIF exporter; its selected resolution is applied to the actual fractal rendering and every saved GIF frame
-- Fractal Animation Studio GIFs use the standard GIF timing: 30 FPS and 1–30 seconds, regardless of the MP4 frame-rate selector; a shared palette is sampled from the animation to keep colors stable
+- Random Pixel and Fractal Animation Studio GIFs offer a shared 25-FPS / 50-FPS graphical toggle switch; 25 FPS is the default and both rates use exact GIF centisecond timing, independently of the MP4 frame-rate selector
 - Video codec selector offers H.264/AVC and H.265/HEVC. H.264/AVC is the default.
 - Bitrate-controlled H.264/AVC and H.265/HEVC exports use resolution-based fixed targets. Fresh random-image video at 1×1 uses constrained quality mode: H.264 NVENC VBR-CQ 12 and CPU x264 CRF 12 share a 500 Mbit/s ceiling at every resolution; H.265 uses VBR-CQ/CRF 20 with the same 500 Mbit/s maximum-bitrate ceiling at every resolution. Both codecs encode 1×1 frames as intra-only.
 - H.264/AVC prefers NVIDIA h264_nvenc and falls back to CPU libx264 when NVENC is unavailable; H.265/HEVC prefers NVIDIA hevc_nvenc and falls back to CPU libx265. Each codec has an independent runtime encoder probe and fallback cache.
 - OpenCL accelerates random-frame generation and image rotation; NVENC accelerates video compression when available. If NVENC cannot initialize, CPU software encoding remains available.
 - Animated GIF export button follows Export Video; the color-depth selector is followed by the Screen effect dropdown and Apply Effect button
 - GIF export offers 13 selectable preset resolutions: 32 × 24, 64 × 48, 96 × 64, 128 × 96, 160 × 128, 256 × 192, 320 × 200, 192 × 108, 384 × 216, 400 × 300, 512 × 384, 640 × 360 and 640 × 480; the default remains 384 × 216
-- GIF duration slider provides 30 whole-second positions (1–30 seconds), defaults to 5 seconds and sits alongside the video duration and frame-rate controls; the selected GIF duration determines the total frame count (30 frames per second)
+- GIF duration slider provides 30 whole-second positions (1–30 seconds), defaults to 5 seconds and sits alongside the video duration and frame-rate controls; the selected GIF duration and GIF frame-rate setting determine the total frame count (25 or 50 frames per second)
 - GIF resolution is selected independently from the 13-item preset dropdown; the chosen width and height are applied to every generated frame and verified in the saved GIF
 - GIF frames use the current color depth, pixel-doubling and applied screen effect, with a fresh random pattern for each frame
+- Main Random Pixel animated GIF export also honors the Image Rotation slider and Clockwise/Counterclockwise selector; rotation progresses smoothly from 0° to the selected 0–720° angle across the GIF frames and is applied before the selected screen effect
 - GIF output uses a shared 256-color palette across frames for stable playback; GIF itself is limited to 256 colors per frame
-- GIF timing uses 30 ms and 40 ms frame delays (GIF stores centisecond delays), distributed across the selected frame count to total the exact selected whole-second duration
+- GIF timing uses exact 40 ms delays at 25 FPS or 20 ms delays at 50 FPS (GIF stores centisecond delays), preserving the selected whole-second duration
 - Video duration: 1–60 seconds
 - Frame rate: 30, 60, or 120 FPS; the compact slider has exactly three positions
 - Video duration slider has exactly 60 discrete whole-second positions (1–60 seconds), with a 600-pixel track for easier selection; it sits beside the compact three-position frame-rate slider (30, 60 or 120 FPS)
@@ -79,6 +80,16 @@ Memory note
 -----------
 24-bit images use three bytes per pixel for RGB color data. Large image dimensions
 therefore require more memory than indexed 1–8 bit images.
+
+
+Sequential export filenames
+---------------------------
+Every accepted PNG, GIF, and MP4 export receives the next number in one shared
+sequence across Random Pixel and Fractal Generator/Fractal Animation Studio
+exports. The counter is persisted in the per-user application settings folder
+and continues after restarting the application. Cancelling a Save dialog does
+not consume a number. Example filenames: random pixel-1.mp4,
+random fractal-2.gif, random pixel-3.png.
 
 Windows executable build
 ------------------------
@@ -163,7 +174,7 @@ The Fractal Tools menu adds five creative-workflow upgrades:
 - Custom color palettes: create named gradients with 2–16 hexadecimal color stops, add/edit/remove stops using the color picker, save and apply palettes, or return to the built-in Random spectrum. Custom gradients are applied in both Numba CPU and OpenCL GPU rendering paths and are retained in bookmarks, gallery metadata and batch outputs.
 - Batch fractal generation: generate 100 or 1,000 images, selecting a specific fractal family or randomizing across all seven. Each output is a PNG with a matching JSON file containing the fractal coordinates, family, palette and render settings. Batch jobs show progress and can be cancelled; optional gallery auto-save follows the gallery preference.
 - Fractal Animation Studio: render an H.264/AVC or H.265/HEVC MP4 zoom journey from the current fractal view toward a selected target point. Choose a 1–60 second duration, 30/60/120 FPS, zoom factor, target X/Y position, 0–720° rotation and rotation direction. The fractal zoom and rotation happen together. It uses the selected CPU/GPU/Automatic rendering mode and preserves the current fractal family, complex parameters and custom palette, along with selected pixel doubling and the applied screen effect. MP4 output is limited to 4K (8,294,400 pixels per frame).
-- Fractal Animation Studio also has an Export GIF action. Select one of the same 13 GIF output resolutions as the main GIF exporter (32×24 through 640×480). The animated GIF follows the studio's current fractal zoom, target, rotation, pixel size, palette and renderer; GIF output is fixed at 30 FPS and supports 1–30 seconds. It uses a shared sampled palette and preserves the requested frame count, including duplicate frames.
+- Fractal Animation Studio also has an Export GIF action. Select one of the same 13 GIF output resolutions as the main GIF exporter (32×24 through 640×480), then choose 25 or 50 FPS with the graphical toggle switch immediately after the resolution menu. The animated GIF follows the studio's current fractal zoom, target, rotation, pixel size, palette and renderer; it supports 1–30 seconds. It uses a shared sampled palette and preserves the requested frame count, including duplicate frames.
 
 Fractal Workspace data is stored under the per-user application directory:
 %APPDATA%\RandomPixelGenerator\FractalWorkspace\
@@ -316,8 +327,10 @@ exporter: 32×24, 64×48, 96×64, 128×96, 160×128, 256×192, 320×200, 192×10
 384×216, 400×300, 512×384, 640×360 and 640×480. The selected size is used for
 fractal rendering, not just post-export scaling.
 
-GIF animation uses 30 FPS (GIF centisecond timing) and supports 1–30 seconds,
-independent of the MP4 frame-rate selector. The animation follows the current
+GIF animation offers 25 or 50 FPS (GIF centisecond timing) and supports 1–30 seconds,
+independent of the MP4 frame-rate selector. The same GIF frame-rate switch appears
+immediately after the GIF resolution menu in the main window and Animation Studio.
+The animation follows the current
 fractal family, viewport, zoom factor, target X/Y, complex parameters, palette,
 pixel size, the applied screen effect and rotation angle/direction. A representative
 set of frames builds one shared 256-color palette for stable color mapping;
@@ -341,7 +354,14 @@ generation or export, wheel adjustments are ignored. Fractal mode retains its
 existing mouse-wheel zoom behavior. The same control supports Linux Button-4
 (up) and Button-5 (down) wheel events.
 
-Regression coverage: test_pixel_size_mousewheel.py
+In Render Pixel mode, left-click and drag the displayed image to pan it. The
+image moves with the pointer; when released, newly exposed areas are filled
+with fresh random pixels using the current color depth and palette. Dragging
+moves by whole pixel-doubling blocks so the pixel grid remains aligned. A
+short on-screen hint at the bottom of the preview describes both wheel and
+drag controls. Fractal mode retains its separate viewport-based pan behavior.
+
+Regression coverage: test_pixel_size_mousewheel.py and test_random_image_pan.py
 
 Palette Apply behavior fix (2026-11-28): Applying/saving a low-bit palette while in Fractal Generator now refreshes the active fractal view and stays in Fractal Generator. In Random Pixel Generator mode, it still refreshes the random image.
 
@@ -510,31 +530,77 @@ Current startup defaults (2026-11-29)
 - Video codec: H.264/AVC. H.265/HEVC remains selectable.
 - The Renderer and Video codec controls are grouped side by side in the main Generate & Export row.
 
-CRT AND RETRO DISPLAY SHADERS
------------------------------
-The Screen Shader dropdown now includes additional CRT-style looks alongside
-existing image effects: CRT Scanlines, Fine Scanlines, Heavy Scanlines,
-Soft Scanlines, Dense Scanlines, Interlaced Scanlines, RGB Scanlines,
-Bright Scanlines, CRT TV, CRT Monitor, Retro TV, Aperture Grille, Shadow Mask,
-Phosphor Glow, and VHS / Analog TV. These are deterministic
-post-processing effects applied to the active preview and supported image,
-GIF, and video export paths after selecting an item and pressing Apply Effect.
-The Shader dropdown and Apply Effect button are positioned immediately to the
-right of the Video codec selector, beside the Renderer control.
+CURRENT SCREEN EFFECTS MENU
+---------------------------
+The Screen effects dropdown retains ordinary image effects and only four
+scanline effects from the former CRT/retro group: True Scanlines, True Scanlines 2x,
+True Scanlines 1+2, and True Scanlines 2+3. The other CRT/retro choices have been
+removed from the menu. All four effects use OpenCL 1.2 when available and matching
+CPU fallbacks otherwise.
 
-All fifteen CRT/retro shaders use dedicated OpenCL 1.2 GPU kernels when a compatible
-OpenCL device is available, independently of whether the main Renderer is set to
-CPU or GPU. Video and GIF processing groups shader work into small frame batches.
-If PyOpenCL, the OpenCL device, or shader compilation is unavailable, the existing
-NumPy/Pillow CPU implementation is used automatically. Other image effects keep
-their existing CPU implementation. Preview status identifies the active shader
-backend (OpenCL GPU or CPU fallback).
 
-Regression coverage: test_screen_effects.py and test_control_layout_order.py
+TRUE SCANLINES (2026-11-30)
+---------------------------
+Added True Scanlines to the Screen effects dropdown. Every even-numbered
+output row (rows 2, 4, 6, ...) is set to zero brightness (black); odd-numbered
+rows retain their original pixels. The effect uses an OpenCL 1.2 kernel when
+a compatible GPU is available and the same exact behavior in the CPU fallback.
+It uses the existing preview and supported image, GIF, and video export paths.
 
-ADDITIONAL SCANLINE STYLES (2026-11-29)
--------------------------------------
-Added Fine, Heavy, Soft, Dense, Interlaced, RGB, and Bright Scanlines to the
-Screen effects dropdown. Each variant has a matching OpenCL 1.2 GPU kernel
-branch and a CPU fallback implementation. They use the existing preview and
-supported PNG, GIF, and video export processing paths.
+
+SCREEN EFFECTS MENU CLEANUP AND TRUE SCANLINES 2X (2026-11-30)
+--------------------------------------------------------------
+The Screen effects dropdown now retains the ordinary image effects plus only
+True Scanlines, True Scanlines 2x, and True Scanlines 1+2 from the CRT/retro effect family. The
+other CRT/retro choices have been removed from the menu. True Scanlines makes
+every even-numbered output row black. True Scanlines 2x repeats a four-row
+pattern: image, image, black, black. Both effects use OpenCL 1.2 when available
+and matching CPU fallbacks otherwise, through the shared preview and supported
+export paths.
+
+
+CURRENT SCREEN EFFECTS AND TRUE SCANLINES 2X (2026-11-30)
+---------------------------------------------------------
+The Screen effects dropdown retains the ordinary image effects plus only
+True Scanlines, True Scanlines 2x, and True Scanlines 1+2 from the former CRT/retro group. The other
+CRT/retro choices have been removed from the menu. True Scanlines makes every
+even-numbered output row black. True Scanlines 2x repeats a four-row pattern:
+two original image rows followed by two pure-black rows. Both effects use
+OpenCL 1.2 when available and matching CPU fallbacks otherwise, through the
+shared preview and supported export paths.
+
+
+True Scanlines 1+2 (2026-11-30)
+Added True Scanlines 1+2 to the Screen effects dropdown. It preserves every
+first row at the original image brightness, sets the following two rows to
+pure black, and repeats this three-row pattern. OpenCL 1.2 and CPU fallback
+implementations are used for previews and supported exports.
+
+
+True Scanlines 1+2 (2026-11-30)
+Added True Scanlines 1+2 to the Screen effects dropdown. It preserves every
+first row at the original image brightness, sets the following two rows to
+pure black, and repeats this three-row pattern. OpenCL 1.2 and CPU fallback
+implementations are used for previews and supported exports.
+
+
+TRUE SCANLINES 2+3 (2026-11-30)
+-------------------------------
+Added True Scanlines 2+3 to the existing Screen effects dropdown. The pattern
+repeats every five rows: preserve rows 1 and 2 at their original brightness,
+then set rows 3, 4, and 5 to pure black. The effect uses a dedicated OpenCL 1.2
+kernel when a compatible GPU is available and matching CPU fallback behavior
+for previews and supported exports.
+
+Selectable GIF frame rates (2026-11-30)
+--------------------------------------
+The former fixed 30-FPS GIF rate has been replaced with a shared 25-FPS / 50-FPS
+switch, defaulting to 25 FPS. The switch appears immediately after the GIF
+resolution menu in the main window and Fractal Animation Studio. Both UI
+switches share one value, and both Random Pixel GIF and fractal animation GIF
+exports use the selected rate. MP4 frame-rate controls are unchanged.
+
+25 FPS produces 25 frames per second with exact 40 ms delays. 50 FPS produces
+50 frames per second with exact 20 ms delays. Both are exact multiples of GIF's
+10 ms centisecond timebase, so exports preserve their selected whole-second
+duration. The 30-second maximum therefore produces up to 1,500 frames at 50 FPS.

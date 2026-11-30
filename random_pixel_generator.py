@@ -42,6 +42,121 @@ class VideoExportCancelled(Exception):
     """Raised internally when the user cancels an active video export."""
 
 
+class GIFFrameRateSwitch(ttk.Frame):
+    """A visible two-position toggle for selecting 25 FPS or 50 FPS GIF output."""
+
+    def __init__(self, master, variable, colors, **kwargs):
+        super().__init__(master, **kwargs)
+        self.variable = variable
+        self.colors = colors
+        self.canvas = tk.Canvas(
+            self,
+            width=54,
+            height=28,
+            highlightthickness=0,
+            bd=0,
+            takefocus=True,
+            cursor="hand2",
+        )
+        self.canvas.pack(side="left")
+        self.value_label = ttk.Label(self, anchor="w")
+        self.value_label.pack(side="left", padx=(6, 0))
+
+        for widget in (self.canvas, self.value_label):
+            widget.bind("<Button-1>", self._on_click, add="+")
+            widget.bind("<Enter>", self._on_enter, add="+")
+            widget.bind("<Leave>", self._on_leave, add="+")
+        self.canvas.bind("<space>", self._on_key, add="+")
+        self.canvas.bind("<Return>", self._on_key, add="+")
+        self._trace_id = self.variable.trace_add("write", self._on_variable_change)
+        self._draw()
+
+    def _selected_fps(self):
+        try:
+            value = int(self.variable.get())
+        except (TypeError, ValueError, tk.TclError):
+            value = GIF_DEFAULT_FPS
+        return value if value in GIF_FPS_OPTIONS else GIF_DEFAULT_FPS
+
+    def _draw(self):
+        """Draw a pill-shaped track and a movable thumb, then show the value."""
+        try:
+            fps = self._selected_fps()
+            background = getattr(self.colors, "bg", "#f0f0f0")
+            track_color = (
+                getattr(self.colors, "primary", "#2874a6")
+                if fps == 50
+                else getattr(self.colors, "secondary", "#64748b")
+            )
+            self.canvas.configure(background=background)
+            self.canvas.delete("all")
+            # Rounded track: two end caps joined by a center rectangle.
+            self.canvas.create_oval(2, 4, 22, 24, fill=track_color, outline=track_color)
+            self.canvas.create_oval(32, 4, 52, 24, fill=track_color, outline=track_color)
+            self.canvas.create_rectangle(12, 4, 42, 24, fill=track_color, outline=track_color)
+            # The thumb moves left for 25 FPS and right for 50 FPS.
+            thumb_x = 5 if fps == 25 else 33
+            self.canvas.create_oval(
+                thumb_x, 6, thumb_x + 16, 22,
+                fill="#ffffff", outline="#ffffff", width=1,
+            )
+            self.value_label.configure(
+                text=f"{fps} FPS",
+                foreground=getattr(self.colors, "fg", "#202020"),
+            )
+        except tk.TclError:
+            # A trace can fire during dialog teardown; a destroyed widget is harmless.
+            pass
+
+    def _on_variable_change(self, *_args):
+        self._draw()
+
+    def _on_click(self, _event=None):
+        self.invoke()
+        try:
+            self.canvas.focus_set()
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _on_key(self, _event=None):
+        self.invoke()
+        return "break"
+
+    def _on_enter(self, _event=None):
+        try:
+            self.canvas.configure(cursor="hand2")
+        except tk.TclError:
+            pass
+
+    def _on_leave(self, _event=None):
+        try:
+            self.canvas.configure(cursor="hand2")
+        except tk.TclError:
+            pass
+
+    def invoke(self):
+        """Toggle between the two supported GIF frame rates."""
+        current = self._selected_fps()
+        self.variable.set(50 if current == 25 else 25)
+        return self.variable.get()
+
+    def set_theme_colors(self, colors):
+        """Refresh switch colors after the application theme changes."""
+        self.colors = colors
+        self._draw()
+
+    def destroy(self):
+        trace_id = getattr(self, "_trace_id", None)
+        if trace_id:
+            try:
+                self.variable.trace_remove("write", trace_id)
+            except (tk.TclError, ValueError):
+                pass
+            self._trace_id = None
+        super().destroy()
+
+
 class VideoExportControl:
     """Thread-safe cancellation token that can also stop the active FFmpeg process."""
 
@@ -176,14 +291,19 @@ RANDOM_1X1_VIDEO_MAX_WIDTH = 1920
 RANDOM_1X1_VIDEO_MAX_HEIGHT = 1080
 
 
-def default_export_filename(source_type, extension):
-    """Return the short, consistent default filename for each export family."""
+def default_export_filename(source_type, extension, sequence_number=None):
+    """Return the concise export filename, optionally with a sequence suffix."""
     normalized_source = str(source_type or "random").strip().lower()
     stem = "random fractal" if normalized_source in {"fractal", "fractal_animation", "fractal_animation_studio"} else "random pixel"
     suffix = str(extension or "").strip()
     if suffix and not suffix.startswith("."):
         suffix = "." + suffix
-    return f"{stem}{suffix}"
+    sequence_suffix = ""
+    if sequence_number is not None:
+        if isinstance(sequence_number, bool) or int(sequence_number) < 1:
+            raise ValueError("Export sequence numbers must be positive integers.")
+        sequence_suffix = f"-{int(sequence_number)}"
+    return f"{stem}{sequence_suffix}{suffix}"
 
 
 def random_video_export_resolution_limit_message(source_type, pixel_size, width, height):
@@ -310,7 +430,8 @@ GIF_RESOLUTION_OPTIONS = (
 GIF_MIN_SECONDS = 1
 GIF_MAX_SECONDS = 30
 GIF_DEFAULT_SECONDS = 5
-GIF_FPS = 30
+GIF_FPS_OPTIONS = (25, 50)
+GIF_DEFAULT_FPS = 25
 PROJECT_URL = "https://github.com/KastriotH/pixel-generator"
 
 # ttkbootstrap 2.2.x provides 15 curated theme families in light/dark pairs.
@@ -473,6 +594,13 @@ def get_window_position_path():
     return os.path.join(base_dir, "RandomPixelGenerator", "window_position.json")
 
 
+def get_export_sequence_path():
+    """Return the per-user path that persists the global export filename counter."""
+    return os.path.join(
+        os.path.dirname(get_window_position_path()), "export_sequence.json"
+    )
+
+
 def load_window_position(path=None):
     """Load saved x/y coordinates, returning None for missing/invalid settings."""
     path = path or get_window_position_path()
@@ -614,6 +742,32 @@ def _atomic_write_json(path, value):
                 os.remove(temporary_path)
         except OSError:
             pass
+
+
+def load_export_sequence_number(path=None):
+    """Return the last used export number; zero means the next export is -1."""
+    path = path or get_export_sequence_path()
+    try:
+        with open(path, "r", encoding="utf-8") as stream:
+            value = json.load(stream).get("last_number", 0)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return 0
+        return value
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0
+
+
+def next_export_filename(source_type, extension, sequence_path=None):
+    """Return the next globally numbered filename and its number without reserving it."""
+    number = load_export_sequence_number(sequence_path) + 1
+    return default_export_filename(source_type, extension, number), number
+
+
+def save_export_sequence_number(number, path=None):
+    """Persist the last number used by an accepted export save dialog."""
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        raise ValueError("Export sequence numbers must be positive integers.")
+    _atomic_write_json(os.fspath(path or get_export_sequence_path()), {"last_number": number})
 
 
 def load_fractal_bookmarks(path=None):
@@ -1463,74 +1617,12 @@ inline float3 pg_crt_read_rgb(
         (float)input_pixels[index + 2]);
 }
 
-inline float pg_crt_gaussian_weight(const int offset, const int radius)
-{
-    const int distance = abs(offset);
-    if (radius == 1)
-        return distance == 0 ? 2.0f : 1.0f;
-    if (radius == 2) {
-        if (distance == 0) return 6.0f;
-        if (distance == 1) return 4.0f;
-        return 1.0f;
-    }
-    if (distance == 0) return 20.0f;
-    if (distance == 1) return 15.0f;
-    if (distance == 2) return 6.0f;
-    return 1.0f;
-}
-
-inline float3 pg_crt_blur(
-    __global const uchar *input_pixels,
-    const int frame_index,
-    const int width,
-    const int height,
-    const int x,
-    const int y,
-    const int radius)
-{
-    float3 total = (float3)(0.0f, 0.0f, 0.0f);
-    float weight_total = 0.0f;
-    for (int dy = -radius; dy <= radius; ++dy) {
-        const float wy = pg_crt_gaussian_weight(dy, radius);
-        for (int dx = -radius; dx <= radius; ++dx) {
-            const float weight = wy * pg_crt_gaussian_weight(dx, radius);
-            total += pg_crt_read_rgb(
-                input_pixels, frame_index, width, height, x + dx, y + dy
-            ) * weight;
-            weight_total += weight;
-        }
-    }
-    return total / fmax(weight_total, 1.0f);
-}
-
-inline float pg_crt_scanline_gain(const int y, const float strength)
-{
-    const float row_gain = ((y & 1) == 0) ? 1.0f : (1.0f - strength);
-    const float fine_pattern = 0.985f + 0.015f * cos((float)y * 3.14159265358979323846f);
-    return row_gain * fine_pattern;
-}
-
-inline float pg_crt_vignette_gain(
-    const int x, const int y, const int width, const int height,
-    const float amount)
-{
-    const float nx = ((float)x - ((float)width - 1.0f) * 0.5f)
-        / fmax(1.0f, (float)width * 0.5f);
-    const float ny = ((float)y - ((float)height - 1.0f) * 0.5f)
-        / fmax(1.0f, (float)height * 0.5f);
-    const float radius = sqrt((nx * 0.88f) * (nx * 0.88f) + ny * ny);
-    return clamp(
-        1.0f - amount * pow(fmax(0.0f, radius - 0.18f), 1.55f),
-        0.58f, 1.0f);
-}
-
 __kernel void pg_apply_crt_effects(
     __global const uchar *input_pixels,
     __global uchar *output_pixels,
     const int width,
     const int height,
-    const int effect_id,
-    const int blur_radius)
+    const int effect_id)
 {
     const int x = (int)get_global_id(0);
     const int y = (int)get_global_id(1);
@@ -1540,83 +1632,15 @@ __kernel void pg_apply_crt_effects(
     const float3 original = pg_crt_read_rgb(
         input_pixels, frame_index, width, height, x, y);
     float3 result = original;
-    const float3 fringe = (float3)(
-        pg_crt_read_rgb(input_pixels, frame_index, width, height, x - 1, y).x,
-        original.y,
-        pg_crt_read_rgb(input_pixels, frame_index, width, height, x + 1, y).z);
 
-    if (effect_id == 0) { // CRT Scanlines
-        result = original * pg_crt_scanline_gain(y, 0.36f) * 0.985f;
-    } else if (effect_id == 1) { // CRT TV
-        result = fringe * 0.90f
-            + pg_crt_blur(input_pixels, frame_index, width, height, x, y, blur_radius) * 0.17f;
-        result *= pg_crt_scanline_gain(y, 0.33f);
-        result *= pg_crt_vignette_gain(x, y, width, height, 0.36f);
-    } else if (effect_id == 2) { // CRT Monitor
-        result = fringe * pg_crt_scanline_gain(y, 0.30f)
-            * pg_crt_vignette_gain(x, y, width, height, 0.30f) * 0.97f;
-    } else if (effect_id == 3) { // Retro TV
-        const float band = 1.0f + 0.035f * sin((float)y * 0.19f)
-            + 0.018f * sin((float)y * 0.047f);
-        result = pg_crt_blur(input_pixels, frame_index, width, height, x, y, blur_radius)
-            * band * pg_crt_scanline_gain(y, 0.22f)
-            * pg_crt_vignette_gain(x, y, width, height, 0.18f);
-    } else if (effect_id == 4) { // Aperture Grille
-        float3 mask = (float3)(0.76f, 0.76f, 0.76f);
-        const int stripe = x % 3;
-        if (stripe == 0) mask.x = 1.0f;
-        else if (stripe == 1) mask.y = 1.0f;
-        else mask.z = 1.0f;
-        result = original * pg_crt_scanline_gain(y, 0.16f) * mask
-            * pg_crt_vignette_gain(x, y, width, height, 0.12f);
-    } else if (effect_id == 5) { // Shadow Mask
-        const int phase = (x + 2 * y) % 3;
-        float3 mask = (float3)(0.80f, 0.80f, 0.80f);
-        if (phase == 0) mask.x += 0.20f;
-        else if (phase == 1) mask.y += 0.20f;
-        else mask.z += 0.20f;
-        const float dot_gain = ((x % 3 == 2) && (y % 3 == 2)) ? 0.91f : 1.0f;
-        result = original * pg_crt_scanline_gain(y, 0.12f) * mask * dot_gain
-            * pg_crt_vignette_gain(x, y, width, height, 0.14f);
-    } else if (effect_id == 6) { // Phosphor Glow
-        result = original * 0.86f
-            + pg_crt_blur(input_pixels, frame_index, width, height, x, y, blur_radius) * 0.24f;
-        result *= pg_crt_scanline_gain(y, 0.19f);
-        result *= pg_crt_vignette_gain(x, y, width, height, 0.10f);
-    } else if (effect_id == 7) { // VHS / Analog TV
-        const float band = 1.0f + 0.045f * sin((float)y * 0.12f)
-            + 0.025f * sin((float)y * 0.031f);
-        const float texture = (fmod((float)x * 17.0f + (float)y * 29.0f, 23.0f) - 11.0f) * 0.20f;
-        result = fringe * band * pg_crt_scanline_gain(y, 0.13f) + (float3)(texture);
-    } else if (effect_id == 8) { // Fine Scanlines: narrow, closely spaced lines
-        const float gain = ((y % 2) == 0) ? 1.0f : 0.72f;
-        result = original * gain * (0.992f + 0.008f * cos((float)y * 3.14159265f));
-    } else if (effect_id == 9) { // Heavy Scanlines: deep alternating dark rows
-        const float gain = ((y % 2) == 0) ? 1.0f : 0.34f;
-        result = original * gain * 0.985f;
-    } else if (effect_id == 10) { // Soft Scanlines: rounded, low-contrast wave pattern
-        const float wave = 0.5f + 0.5f * cos((float)y * 3.14159265f);
-        const float gain = 0.76f + 0.24f * wave;
-        result = original * gain;
-    } else if (effect_id == 11) { // Dense Scanlines: repeated three-row structure
-        const int phase = y % 3;
-        const float gain = (phase == 0) ? 1.0f : ((phase == 1) ? 0.78f : 0.48f);
-        result = original * gain;
-    } else if (effect_id == 12) { // Interlaced Scanlines: two alternating fields
-        const int phase = y % 4;
-        const float gain = (phase == 0) ? 1.0f : ((phase == 1) ? 0.58f : ((phase == 2) ? 0.90f : 0.58f));
-        result = original * gain * 0.99f;
-    } else if (effect_id == 13) { // RGB Scanlines: alternating line and phosphor tint
-        const int phase = y % 3;
-        float3 tint = (float3)(0.86f, 0.86f, 0.86f);
-        if (phase == 0) tint.x = 1.0f;
-        else if (phase == 1) tint.y = 1.0f;
-        else tint.z = 1.0f;
-        const float line_gain = ((y % 2) == 0) ? 1.0f : 0.68f;
-        result = original * tint * line_gain;
-    } else if (effect_id == 14) { // Bright Scanlines: bright phosphor rows between dark lines
-        const float gain = ((y % 2) == 0) ? 1.12f : 0.52f;
-        result = original * gain;
+    if (effect_id == 15) { // True Scanlines: black every even-numbered (1-based) row
+        result = ((y & 1) == 1) ? (float3)(0.0f, 0.0f, 0.0f) : original;
+    } else if (effect_id == 16) { // True Scanlines 2x: two image rows, then two black rows
+        result = ((y & 3) >= 2) ? (float3)(0.0f, 0.0f, 0.0f) : original;
+    } else if (effect_id == 17) { // True Scanlines 1+2: one image row, then two black rows
+        result = ((y % 3) != 0) ? (float3)(0.0f, 0.0f, 0.0f) : original;
+    } else if (effect_id == 18) { // True Scanlines 2+3: two image rows, then three black rows
+        result = ((y % 5) >= 2) ? (float3)(0.0f, 0.0f, 0.0f) : original;
     }
 
     const int output_index = ((frame_index * height + y) * width + x) * 3;
@@ -1697,21 +1721,10 @@ class OpenCLFractalRenderer:
     def apply_crt_effect_batch(self, rgb_frames, effect):
         """Apply one CRT shader to an H×W×3 frame or N×H×W×3 batch on the GPU."""
         effect_ids = {
-            "CRT Scanlines": 0,
-            "CRT TV": 1,
-            "CRT Monitor": 2,
-            "Retro TV": 3,
-            "Aperture Grille": 4,
-            "Shadow Mask": 5,
-            "Phosphor Glow": 6,
-            "VHS / Analog TV": 7,
-            "Fine Scanlines": 8,
-            "Heavy Scanlines": 9,
-            "Soft Scanlines": 10,
-            "Dense Scanlines": 11,
-            "Interlaced Scanlines": 12,
-            "RGB Scanlines": 13,
-            "Bright Scanlines": 14,
+            "True Scanlines": 15,
+            "True Scanlines 2x": 16,
+            "True Scanlines 1+2": 17,
+            "True Scanlines 2+3": 18,
         }
         if effect not in effect_ids:
             raise ValueError(f"Unsupported OpenCL CRT shader: {effect!r}")
@@ -1724,14 +1737,6 @@ class OpenCLFractalRenderer:
         frame_count, height, width, _channels = frames.shape
         if frame_count < 1 or width < 1 or height < 1:
             raise ValueError("CRT shader frames must have positive dimensions.")
-        min_dimension = min(width, height)
-        if effect == "Retro TV":
-            blur_radius = 1
-        elif effect in ("CRT TV", "Phosphor Glow"):
-            blur_radius = 3 if min_dimension >= 1500 else (2 if min_dimension >= 600 else 1)
-        else:
-            blur_radius = 1
-
         self._ensure_crt_kernels()
         flags = cl.mem_flags
         required_bytes = frames.nbytes
@@ -1752,7 +1757,7 @@ class OpenCLFractalRenderer:
                 self.queue, (width, height, frame_count), None,
                 self._crt_input_buffer, self._crt_output_buffer,
                 np.int32(width), np.int32(height),
-                np.int32(effect_ids[effect]), np.int32(blur_radius),
+                np.int32(effect_ids[effect]),
             )
             output = np.empty_like(frames)
             cl.enqueue_copy(
@@ -3374,6 +3379,91 @@ def generate_random_image(width, height, depth, custom_palette=None, rng=None):
     return Image.fromarray(rgb, mode="RGB"), 1 << depth
 
 
+def pan_random_image(image, dx, dy, depth, rng=None):
+    """Move a random image and generate fresh pixels in the newly exposed area.
+
+    ``dx`` and ``dy`` are source-image pixel offsets: positive values move the
+    existing image right/down, while negative values move it left/up. Indexed
+    images retain their palette and receive fresh random palette indices;
+    true-color images receive fresh pixels at the selected RGB bit depth.
+    """
+    if not isinstance(image, Image.Image):
+        raise TypeError("image must be a Pillow image")
+    depth = int(depth)
+    if not 1 <= depth <= 24:
+        raise ValueError("Color depth must be between 1 and 24 bits.")
+    if image.mode not in ("P", "RGB"):
+        raise ValueError("Random image panning supports indexed and RGB images.")
+
+    width, height = image.size
+    dx = max(-width, min(width, int(dx)))
+    dy = max(-height, min(height, int(dy)))
+    if dx == 0 and dy == 0:
+        return image.copy()
+
+    rng = create_random_generator() if rng is None else rng
+
+    if image.mode == "P":
+        source = np.asarray(image, dtype=np.uint8)
+        palette_size = 1 << min(depth, 8)
+
+        def random_region(region_width, region_height):
+            return rng.integers(
+                0, palette_size,
+                size=(region_height, region_width),
+                dtype=np.uint8,
+            )
+
+        output = source.copy()
+        if dx > 0:
+            output[:, :dx] = random_region(dx, height)
+        elif dx < 0:
+            output[:, width + dx:] = random_region(-dx, height)
+        if dy > 0:
+            output[:dy, :] = random_region(width, dy)
+        elif dy < 0:
+            output[height + dy:, :] = random_region(width, -dy)
+    else:
+        source = np.asarray(image.convert("RGB"), dtype=np.uint8)
+
+        def random_region(region_width, region_height):
+            return generate_rgb_pixels(
+                region_width, region_height, depth, rng=rng
+            )
+
+        output = source.copy()
+        if dx > 0:
+            output[:, :dx, :] = random_region(dx, height)
+        elif dx < 0:
+            output[:, width + dx:, :] = random_region(-dx, height)
+        if dy > 0:
+            output[:dy, :, :] = random_region(width, dy)
+        elif dy < 0:
+            output[height + dy:, :, :] = random_region(width, -dy)
+
+    # Paste the portion of the original image that remains inside the frame.
+    source_x0 = max(0, -dx)
+    source_x1 = min(width, width - dx)
+    source_y0 = max(0, -dy)
+    source_y1 = min(height, height - dy)
+    dest_x0 = max(0, dx)
+    dest_x1 = min(width, width + dx)
+    dest_y0 = max(0, dy)
+    dest_y1 = min(height, height + dy)
+    if source_x1 > source_x0 and source_y1 > source_y0:
+        output[dest_y0:dest_y1, dest_x0:dest_x1] = source[
+            source_y0:source_y1, source_x0:source_x1
+        ]
+
+    result = Image.fromarray(np.ascontiguousarray(output), mode=image.mode)
+    if image.mode == "P":
+        palette = image.getpalette()
+        if palette is not None:
+            result.putpalette(palette)
+        result.info.update(image.info)
+    return result
+
+
 def pixelate_image(image, pixel_size=1, bilinear=False):
     """Apply square pixel blocks, optionally smoothing their transitions.
 
@@ -3448,11 +3538,8 @@ SCREEN_EFFECT_OPTIONS = (
     "None", "Gaussian Blur", "Soft Blur", "Sharpen", "Strong Sharpen",
     "Posterize", "Grayscale", "Sepia", "Invert", "Edge Detect",
     "Emboss", "High Contrast", "Vignette", "Vintage",
-    # CRT / retro display shader-style post-processing effects.
-    "CRT Scanlines", "CRT TV", "CRT Monitor", "Retro TV",
-    "Aperture Grille", "Shadow Mask", "Phosphor Glow", "VHS / Analog TV",
-    "Fine Scanlines", "Heavy Scanlines", "Soft Scanlines", "Dense Scanlines",
-    "Interlaced Scanlines", "RGB Scanlines", "Bright Scanlines",
+    "True Scanlines", "True Scanlines 2x", "True Scanlines 1+2",
+    "True Scanlines 2+3",
 )
 
 
@@ -3505,162 +3592,32 @@ def _apply_screen_effect_cpu(image, effect="None"):
         return ImageEnhance.Contrast(vintage).enhance(0.92)
 
     if effect in {
-        "CRT Scanlines", "CRT TV", "CRT Monitor", "Retro TV",
-        "Aperture Grille", "Shadow Mask", "Phosphor Glow", "VHS / Analog TV",
-        "Fine Scanlines", "Heavy Scanlines", "Soft Scanlines", "Dense Scanlines",
-        "Interlaced Scanlines", "RGB Scanlines", "Bright Scanlines",
+        "True Scanlines", "True Scanlines 2x", "True Scanlines 1+2",
+        "True Scanlines 2+3",
     }:
-        source = np.asarray(rgb, dtype=np.float32)
-        height, width = source.shape[:2]
-        y = np.arange(height, dtype=np.float32)[:, np.newaxis]
-        x = np.arange(width, dtype=np.float32)[np.newaxis, :]
-
-        def add_scanlines(values, strength=0.30):
-            # Alternate phosphor rows, with a very subtle overall line pattern.
-            row_gain = np.where((np.arange(height) % 2)[:, None] == 0, 1.0, 1.0 - strength)
-            fine = 0.985 + 0.015 * np.cos(y * np.pi)
-            return values * (row_gain * fine)[..., np.newaxis]
-
-        def add_vignette(values, amount=0.22):
-            nx = (x - (width - 1) / 2.0) / max(1.0, width / 2.0)
-            ny = (y - (height - 1) / 2.0) / max(1.0, height / 2.0)
-            radius = np.sqrt((nx * 0.88) ** 2 + ny ** 2)
-            gain = np.clip(1.0 - amount * np.maximum(0.0, radius - 0.18) ** 1.55, 0.58, 1.0)
-            return values * gain[..., np.newaxis]
-
-        def rgb_fringe(values):
-            # Edge-safe horizontal channel offsets imitate CRT convergence.
-            result = values.copy()
-            if width > 1:
-                result[:, :, 0] = np.concatenate((values[:, :1, 0], values[:, :-1, 0]), axis=1)
-                result[:, :, 2] = np.concatenate((values[:, 1:, 2], values[:, -1:, 2]), axis=1)
-            return result
-
-        if effect == "Fine Scanlines":
-            row_gain = np.where((np.arange(height) % 2)[:, None] == 0, 1.0, 0.72)
-            fine = 0.992 + 0.008 * np.cos(y * np.pi)
-            result = source * (row_gain * fine)[..., np.newaxis]
-            return Image.fromarray(np.clip(result, 0, 255).astype(np.uint8), mode="RGB")
-
-        if effect == "Heavy Scanlines":
-            row_gain = np.where((np.arange(height) % 2)[:, None] == 0, 1.0, 0.34)
-            result = source * row_gain[..., np.newaxis] * 0.985
-            return Image.fromarray(np.clip(result, 0, 255).astype(np.uint8), mode="RGB")
-
-        if effect == "Soft Scanlines":
-            wave = 0.5 + 0.5 * np.cos(y * np.pi)
-            result = source * (0.76 + 0.24 * wave)[..., np.newaxis]
-            return Image.fromarray(np.clip(result, 0, 255).astype(np.uint8), mode="RGB")
-
-        if effect == "Dense Scanlines":
-            phase = (np.arange(height) % 3)[:, None]
-            row_gain = np.where(phase == 0, 1.0, np.where(phase == 1, 0.78, 0.48))
-            result = source * row_gain[..., np.newaxis]
-            return Image.fromarray(np.clip(result, 0, 255).astype(np.uint8), mode="RGB")
-
-        if effect == "Interlaced Scanlines":
-            phase = (np.arange(height) % 4)[:, None]
-            row_gain = np.where(phase == 0, 1.0, np.where(phase == 1, 0.58, np.where(phase == 2, 0.90, 0.58)))
-            result = source * row_gain[..., np.newaxis] * 0.99
-            return Image.fromarray(np.clip(result, 0, 255).astype(np.uint8), mode="RGB")
-
-        if effect == "RGB Scanlines":
-            phase = np.arange(height) % 3
-            tint = np.full((height, 1, 3), 0.86, dtype=np.float32)
-            tint[phase == 0, 0, 0] = 1.0
-            tint[phase == 1, 0, 1] = 1.0
-            tint[phase == 2, 0, 2] = 1.0
-            row_gain = np.where((np.arange(height) % 2)[:, None] == 0, 1.0, 0.68)
-            result = source * tint * row_gain[..., np.newaxis]
-            return Image.fromarray(np.clip(result, 0, 255).astype(np.uint8), mode="RGB")
-
-        if effect == "Bright Scanlines":
-            row_gain = np.where((np.arange(height) % 2)[:, None] == 0, 1.12, 0.52)
-            result = source * row_gain[..., np.newaxis]
-            return Image.fromarray(np.clip(result, 0, 255).astype(np.uint8), mode="RGB")
-
-        if effect == "CRT Scanlines":
-            result = add_scanlines(source, strength=0.36)
-            result *= 0.985
-            return Image.fromarray(np.clip(result, 0, 255).astype(np.uint8), mode="RGB")
-
-        if effect == "Aperture Grille":
-            # RGB phosphor columns: each subpixel stripe favors one channel.
-            stripe = (np.arange(width) % 3)
-            mask = np.full((1, width, 3), 0.76, dtype=np.float32)
-            for channel in range(3):
-                mask[0, stripe == channel, channel] = 1.0
-            result = add_scanlines(source, strength=0.16) * mask
-            result = add_vignette(result, amount=0.12)
-            return Image.fromarray(np.clip(result, 0, 255).astype(np.uint8), mode="RGB")
-
-        if effect == "Shadow Mask":
-            # Repeating triad/dot mask with a subtle dark gap between phosphors.
-            xx = np.arange(width)[np.newaxis, :]
-            yy = np.arange(height)[:, np.newaxis]
-            phase = (xx + 2 * yy) % 3
-            mask = np.full((height, width, 3), 0.80, dtype=np.float32)
-            for channel in range(3):
-                mask[:, :, channel] += (phase == channel).astype(np.float32) * 0.20
-            dot = np.where(((xx % 3 == 2) & (yy % 3 == 2)), 0.91, 1.0)
-            result = add_scanlines(source, strength=0.12) * mask * dot[..., np.newaxis]
-            result = add_vignette(result, amount=0.14)
-            return Image.fromarray(np.clip(result, 0, 255).astype(np.uint8), mode="RGB")
-
-        if effect == "Phosphor Glow":
-            glow = np.asarray(rgb.filter(ImageFilter.GaussianBlur(radius=max(0.7, min(2.0, min(width, height) / 900.0)))), dtype=np.float32)
-            result = source * 0.86 + glow * 0.24
-            result = add_scanlines(result, strength=0.19)
-            result = add_vignette(result, amount=0.10)
-            return Image.fromarray(np.clip(result, 0, 255).astype(np.uint8), mode="RGB")
-
-        if effect == "CRT Monitor":
-            result = rgb_fringe(source)
-            result = add_scanlines(result, strength=0.30)
-            result = add_vignette(result, amount=0.30)
-            result *= 0.97
-            return Image.fromarray(np.clip(result, 0, 255).astype(np.uint8), mode="RGB")
-
-        if effect == "CRT TV":
-            # Classic television look: slight convergence error, scanlines,
-            # soft phosphor bloom, and stronger edge darkening.
-            result = rgb_fringe(source)
-            glow = np.asarray(rgb.filter(ImageFilter.GaussianBlur(radius=max(0.8, min(2.2, min(width, height) / 780.0)))), dtype=np.float32)
-            result = result * 0.90 + glow * 0.17
-            result = add_scanlines(result, strength=0.33)
-            result = add_vignette(result, amount=0.36)
-            return Image.fromarray(np.clip(result, 0, 255).astype(np.uint8), mode="RGB")
-
-        if effect == "Retro TV":
-            # Soft analog television image with deterministic horizontal
-            # interference bands (no random source, so previews/exports match).
-            softened = np.asarray(rgb.filter(ImageFilter.GaussianBlur(radius=0.45)), dtype=np.float32)
-            band = 1.0 + 0.035 * np.sin(y * 0.19) + 0.018 * np.sin(y * 0.047)
-            result = softened * band[..., np.newaxis]
-            result = add_scanlines(result, strength=0.22)
-            result = add_vignette(result, amount=0.18)
-            return Image.fromarray(np.clip(result, 0, 255).astype(np.uint8), mode="RGB")
-
-        if effect == "VHS / Analog TV":
-            # Mild chroma misalignment and stable horizontal interference.
-            result = rgb_fringe(source)
-            band = 1.0 + 0.045 * np.sin(y * 0.12) + 0.025 * np.sin(y * 0.031)
-            result = result * band[..., np.newaxis]
-            result = add_scanlines(result, strength=0.13)
-            # A deterministic, low-amplitude analogue texture avoids changing
-            # from frame to frame and does not consume the app's PRNG stream.
-            texture = (((x * 17.0 + y * 29.0) % 23.0) - 11.0) * 0.20
-            result = result + texture[..., np.newaxis]
-            return Image.fromarray(np.clip(result, 0, 255).astype(np.uint8), mode="RGB")
+        # Preserve image rows exactly and set designated scanline rows to zero.
+        source = np.asarray(rgb, dtype=np.uint8).copy()
+        row_indices = np.arange(source.shape[0])
+        if effect == "True Scanlines":
+            black_rows = (row_indices % 2) == 1
+        elif effect == "True Scanlines 2x":
+            # Pattern repeats every four rows: image, image, black, black.
+            black_rows = (row_indices % 4) >= 2
+        elif effect == "True Scanlines 1+2":
+            # Pattern repeats every three rows: image, black, black.
+            black_rows = (row_indices % 3) != 0
+        else:
+            # Pattern repeats every five rows: image, image, black, black, black.
+            black_rows = (row_indices % 5) >= 2
+        source[black_rows, :, :] = 0
+        return Image.fromarray(source, mode="RGB")
 
     return rgb
 
 
 CRT_SCREEN_EFFECTS = frozenset({
-    "CRT Scanlines", "CRT TV", "CRT Monitor", "Retro TV",
-    "Aperture Grille", "Shadow Mask", "Phosphor Glow", "VHS / Analog TV",
-    "Fine Scanlines", "Heavy Scanlines", "Soft Scanlines", "Dense Scanlines",
-    "Interlaced Scanlines", "RGB Scanlines", "Bright Scanlines",
+    "True Scanlines", "True Scanlines 2x", "True Scanlines 1+2",
+    "True Scanlines 2+3",
 })
 _OPENCL_CRT_LAST_ERROR = None
 _OPENCL_CRT_LAST_BACKEND = "CPU"
@@ -5110,11 +5067,22 @@ def normalize_gif_resolution(resolution):
     return selected
 
 
+def normalize_gif_fps(fps):
+    """Validate a supported GIF frame rate (25 or 50 FPS)."""
+    try:
+        selected = int(fps)
+    except (TypeError, ValueError):
+        raise ValueError("GIF frame rate must be 25 or 50 FPS.") from None
+    if selected not in GIF_FPS_OPTIONS or str(fps).strip() != str(selected):
+        raise ValueError("GIF frame rate must be 25 or 50 FPS.")
+    return selected
+
+
 def gif_frame_durations_ms(frame_count, total_duration_ms):
     """Return centisecond-compatible delays totaling the requested duration.
 
-    GIF stores frame delays in 10 ms units. At 30 FPS, 30 ms and 40 ms delays
-    can be distributed so every whole-second duration is exact overall.
+    GIF stores frame delays in 10 ms units. The supported 25-FPS and 50-FPS
+    options map exactly to 40-ms and 20-ms frame delays.
     """
     frame_count = int(frame_count)
     total_duration_ms = int(total_duration_ms)
@@ -5146,7 +5114,7 @@ def _write_gif_frames_preserving_duplicates(output_path, frames, durations_ms):
     Pillow's high-level ``save_all`` writer coalesces consecutive identical
     frames by adding their delays together. That optimization is normally
     harmless, but tiny canvases and large pixel blocks can produce many
-    repeated frames; our exporter validates a fixed 30-FPS frame count. Writing
+    repeated frames; our exporter validates the selected GIF frame count. Writing
     full-canvas frames directly through Pillow's GIF frame encoder preserves
     the requested frame count and keeps the rendered animation unchanged.
 
@@ -5205,12 +5173,16 @@ def encode_random_gif(
     screen_effect="None",
     random_generator=DEFAULT_RANDOM_GENERATOR,
     random_seed=None,
+    rotation_degrees=0,
+    rotation_direction="Clockwise",
+    fps=GIF_DEFAULT_FPS,
 ):
     """Export a GIF whose frame stream comes from PCG64DXSM."""
     depth = int(depth)
     pixel_size = int(pixel_size)
     duration_seconds = int(duration_seconds)
     gif_width, gif_height = normalize_gif_resolution(resolution)
+    fps = normalize_gif_fps(fps)
     if not 1 <= depth <= 24:
         raise ValueError("Color depth must be between 1 and 24 bits.")
     if not 1 <= pixel_size <= 32:
@@ -5219,15 +5191,31 @@ def encode_random_gif(
         raise ValueError(
             f"GIF duration must be between {GIF_MIN_SECONDS} and {GIF_MAX_SECONDS} seconds."
         )
+    if not 0 <= float(rotation_degrees) <= VIDEO_MAX_ROTATION_DEGREES:
+        raise ValueError("Rotation angle must be between 0 and 720 degrees.")
+    if str(rotation_direction) not in ("Clockwise", "Counterclockwise"):
+        raise ValueError("Rotation direction must be Clockwise or Counterclockwise.")
 
-    total_frames = duration_seconds * GIF_FPS
+    total_frames = duration_seconds * fps
     total_duration_ms = duration_seconds * 1000
+
+    def rotate_frame_array(frame, frame_index):
+        if float(rotation_degrees) <= 0.0:
+            return np.ascontiguousarray(frame, dtype=np.uint8)
+        image = Image.fromarray(np.ascontiguousarray(frame, dtype=np.uint8), mode="RGB")
+        rotated = rotate_video_frame(
+            image, frame_index, total_frames,
+            rotation_degrees=rotation_degrees,
+            direction=rotation_direction,
+        )
+        return np.ascontiguousarray(np.asarray(rotated, dtype=np.uint8))
+
     rng = create_random_generator(random_generator, random_seed)
     palette = (
         np.asarray(custom_palette if custom_palette is not None else make_random_palette(depth, rng=rng), dtype=np.uint8)
         if depth <= 8 else None
     )
-    # Keep memory predictable even at the 30-second / 900-frame maximum by
+    # Keep memory predictable even at the 30-second / 1,500-frame maximum by
     # sampling small thumbnails for a shared palette, then regenerating frames
     # from their per-frame seeds for final encoding.
     sample_width = min(64, gif_width)
@@ -5251,6 +5239,11 @@ def encode_random_gif(
                 )
                 for seed in batch_seeds
             ], axis=0)
+            if float(rotation_degrees) > 0.0:
+                raw_frames = np.stack([
+                    rotate_frame_array(frame, batch_start + offset)
+                    for offset, frame in enumerate(raw_frames)
+                ], axis=0)
             processed_frames = apply_screen_effect_to_rgb_batch(raw_frames, screen_effect)
             for offset, processed in enumerate(processed_frames):
                 frame_index = batch_start + offset
@@ -5265,6 +5258,7 @@ def encode_random_gif(
                 rng=create_random_generator(random_generator, int(seed)),
                 palette=palette, bilinear=bilinear,
             )
+            frame = rotate_frame_array(frame, frame_index)
             thumbnail_source = apply_screen_effect(
                 Image.fromarray(np.ascontiguousarray(frame), mode="RGB"), screen_effect
             )
@@ -5292,6 +5286,11 @@ def encode_random_gif(
                     )
                     for seed in batch_seeds
                 ], axis=0)
+                if float(rotation_degrees) > 0.0:
+                    raw_frames = np.stack([
+                        rotate_frame_array(frame, batch_start + offset)
+                        for offset, frame in enumerate(raw_frames)
+                    ], axis=0)
                 processed_frames = apply_screen_effect_to_rgb_batch(raw_frames, screen_effect)
                 for offset, processed in enumerate(processed_frames):
                     indexed_frame = Image.fromarray(processed, mode="RGB").quantize(
@@ -5307,6 +5306,7 @@ def encode_random_gif(
                     rng=create_random_generator(random_generator, int(seed)),
                     palette=palette, bilinear=bilinear,
                 )
+                frame = rotate_frame_array(frame, frame_index)
                 rgb_frame = apply_screen_effect(
                     Image.fromarray(np.ascontiguousarray(frame), mode="RGB"), screen_effect
                 )
@@ -5370,8 +5370,9 @@ def encode_fractal_zoom_animation_gif(
     resolution=GIF_DEFAULT_RESOLUTION,
     cancel_control=None,
     screen_effect="None",
+    fps=GIF_DEFAULT_FPS,
 ):
-    """Render a 30-FPS fractal zoom/rotation journey as an animated GIF.
+    """Render a 25- or 50-FPS fractal zoom/rotation journey as an animated GIF.
 
     The GIF resolution must be one of the same 13 presets offered by the main
     random-pixel GIF exporter. A small set of representative animation frames
@@ -5382,6 +5383,7 @@ def encode_fractal_zoom_animation_gif(
     duration_seconds = int(duration_seconds)
     gif_width, gif_height = normalize_gif_resolution(resolution)
     pixel_size = int(pixel_size)
+    fps = normalize_gif_fps(fps)
 
     if not GIF_MIN_SECONDS <= duration_seconds <= GIF_MAX_SECONDS:
         raise ValueError(
@@ -5412,7 +5414,7 @@ def encode_fractal_zoom_animation_gif(
         start_state, float(target_x), float(target_y), float(zoom_factor),
         gif_width, gif_height,
     )
-    total_frames = duration_seconds * GIF_FPS
+    total_frames = duration_seconds * fps
     total_duration_ms = duration_seconds * 1000
 
     def render_frame(frame_index, render_width, render_height, render_pixel_size):
@@ -5536,7 +5538,7 @@ def encode_fractal_zoom_animation_gif(
             "width": gif_width,
             "height": gif_height,
             "duration_seconds": duration_seconds,
-            "fps": GIF_FPS,
+            "fps": fps,
         }
     except Exception:
         _remove_incomplete_video_file(output_path)
@@ -5652,12 +5654,14 @@ class RandomPixelGenerator:
         self.gif_resolution_var = tk.StringVar(
             value=format_gif_resolution(GIF_DEFAULT_RESOLUTION)
         )
+        self.gif_fps_var = tk.IntVar(value=GIF_DEFAULT_FPS)
         self.gif_duration_label_var = tk.StringVar(
             value=f"{GIF_DEFAULT_SECONDS} seconds"
         )
         self.current_gif_duration = GIF_DEFAULT_SECONDS
         self.current_gif_resolution = GIF_DEFAULT_RESOLUTION
-        self.current_gif_frames = GIF_DEFAULT_SECONDS * GIF_FPS
+        self.current_gif_fps = GIF_DEFAULT_FPS
+        self.current_gif_frames = GIF_DEFAULT_SECONDS * GIF_DEFAULT_FPS
         self.current_video_fps = VIDEO_DEFAULT_FPS
         self.current_video_frames = VIDEO_DEFAULT_FPS * VIDEO_DEFAULT_SECONDS
         self.current_video_duration = VIDEO_DEFAULT_SECONDS
@@ -5955,11 +5959,23 @@ class RandomPixelGenerator:
         )
         self.gif_resolution_combo.grid(row=1, column=0, sticky="w")
 
-        # Place both rotation controls immediately to the right of GIF
-        # Resolution, keeping Image Rotation before Rotation Direction.
+        # The GIF frame-rate selector follows GIF resolution and controls both
+        # standard GIF and Fractal Animation Studio GIF exports.
+        gif_fps_frame = ttk.Frame(video_controls_frame)
+        gif_fps_frame.grid(row=0, column=4, padx=(14, 0), sticky="nw")
+        ttk.Label(gif_fps_frame, text="GIF frame rate:").grid(
+            row=0, column=0, sticky="w"
+        )
+        self.gif_fps_switch = GIFFrameRateSwitch(
+            gif_fps_frame, self.gif_fps_var, self.theme_style.colors
+        )
+        self.gif_fps_switch.grid(row=1, column=0, sticky="w")
+
+        # Place rotation controls after the GIF frame-rate switch, keeping
+        # Image Rotation before Rotation Direction.
         rotation_controls_frame = ttk.Frame(video_controls_frame)
         rotation_controls_frame.grid(
-            row=0, column=4, padx=(18, 0), pady=(0, 0), sticky="nw"
+            row=0, column=5, padx=(14, 0), pady=(0, 0), sticky="nw"
         )
 
         rotation_frame = ttk.Frame(rotation_controls_frame)
@@ -6030,6 +6046,18 @@ class RandomPixelGenerator:
         self.canvas.bind("<Button-5>", self._on_fractal_mousewheel_linux)
         self.preview_bounds = None
         self._pan_drag = None
+        self.pixel_interaction_hint = ttk.Label(
+            root,
+            text=(
+                "Mouse wheel over the image: zoom pixel blocks in/out by changing "
+                "pixel doubling.  Left-drag: move the image; newly exposed areas "
+                "are filled with fresh random pixels."
+            ),
+            anchor="center",
+            justify="center",
+            padding=(10, 2, 10, 6),
+        )
+        self.pixel_interaction_hint.pack(fill="x", before=self.status_label)
 
         # ttk widgets are themed by ttkbootstrap; apply matching colors to the
         # remaining classic Tk scales, canvas, menus and About hyperlink.
@@ -6161,6 +6189,16 @@ class RandomPixelGenerator:
                 )
             except tk.TclError:
                 pass
+
+        # Refresh custom Canvas-based GIF toggles along with the ttk theme.
+        for attribute_name in ("gif_fps_switch", "animation_gif_fps_switch"):
+            switch = getattr(self, attribute_name, None)
+            if switch is not None:
+                try:
+                    if switch.winfo_exists():
+                        switch.set_theme_colors(colors)
+                except tk.TclError:
+                    pass
 
         # Classic Tk Scale widgets are used for the long pixel/video/GIF sliders.
         for attribute_name in (
@@ -6453,6 +6491,21 @@ class RandomPixelGenerator:
             return
         self._commit_fractal_view(reset_fractal_view_state(self.current_fractal_view_state))
 
+    def _set_pixel_interaction_hint_visible(self, image_type):
+        """Show wheel/drag help only while the Random Pixel screen is active."""
+        hint = getattr(self, "pixel_interaction_hint", None)
+        if hint is None:
+            return
+        try:
+            if image_type == "random":
+                if hint.winfo_manager() != "pack":
+                    hint.pack(fill="x", before=self.status_label)
+            elif hint.winfo_manager():
+                hint.pack_forget()
+        except tk.TclError:
+            # A screen transition during application shutdown should be harmless.
+            pass
+
     def _preview_coordinates(self, x, y):
         """Convert canvas coordinates to normalized image coordinates."""
         bounds = self.preview_bounds
@@ -6467,9 +6520,14 @@ class RandomPixelGenerator:
         )
 
     def _on_fractal_pan_start(self, event):
+        image_type = getattr(self, "current_image_type", "random")
+        is_fractal = (
+            image_type == "fractal"
+            and isinstance(getattr(self, "current_fractal_view_state", None), dict)
+        )
+        is_random = image_type == "random" and getattr(self, "base_image", None) is not None
         if (
-            self.current_image_type != "fractal"
-            or not isinstance(self.current_fractal_view_state, dict)
+            not (is_fractal or is_random)
             or self.is_generating
             or self.is_exporting_video
             or self.is_exporting_gif
@@ -6480,11 +6538,15 @@ class RandomPixelGenerator:
         if self._preview_coordinates(event.x, event.y) is None:
             return
         self._pan_drag = {
+            "image_type": image_type,
             "start_x": int(event.x),
             "start_y": int(event.y),
             "last_x": int(event.x),
             "last_y": int(event.y),
-            "view_state": dict(self.current_fractal_view_state),
+            "view_state": (
+                dict(self.current_fractal_view_state)
+                if is_fractal else None
+            ),
             "bounds": tuple(self.preview_bounds),
         }
         try:
@@ -6501,7 +6563,14 @@ class RandomPixelGenerator:
             self.canvas.move("preview_image", delta_x, delta_y)
             self._pan_drag["last_x"] = int(event.x)
             self._pan_drag["last_y"] = int(event.y)
-            self.status_var.set("Panning fractal — release the mouse to render this area...")
+            if self._pan_drag.get("image_type") == "random":
+                self.status_var.set(
+                    "Moving random image — release to fill exposed areas with fresh pixels..."
+                )
+            else:
+                self.status_var.set(
+                    "Panning fractal — release the mouse to render this area..."
+                )
 
     def _on_fractal_pan_end(self, event):
         if self._pan_drag is None:
@@ -6518,6 +6587,32 @@ class RandomPixelGenerator:
             self.show_preview()
             return
         _left, _top, display_width, display_height = drag["bounds"]
+        if drag.get("image_type") == "random":
+            if self.base_image is None or self.current_depth is None:
+                self.show_preview()
+                return
+            source_width, source_height = self.base_image.size
+            scale_x = display_width / max(1, source_width)
+            scale_y = display_height / max(1, source_height)
+            block_size = max(1, int(self.pixel_size_var.get()))
+            source_dx = int(round((delta_x / max(scale_x, 1e-12)) / block_size)) * block_size
+            source_dy = int(round((delta_y / max(scale_y, 1e-12)) / block_size)) * block_size
+            if source_dx == 0 and source_dy == 0:
+                self.show_preview()
+                return
+            try:
+                self.base_image = pan_random_image(
+                    self.base_image, source_dx, source_dy, self.current_depth
+                )
+                self._refresh_image_preview()
+                self.status_var.set(
+                    "Random image moved; newly exposed areas were filled with fresh random pixels."
+                )
+            except Exception as exc:
+                self.show_preview()
+                self.status_var.set(f"Could not pan random image: {exc}")
+            return
+
         view_state = pan_fractal_view(
             drag["view_state"], delta_x, delta_y,
             display_width, display_height,
@@ -7087,6 +7182,7 @@ class RandomPixelGenerator:
             self.current_depth = depth
             self.current_color_count = color_count
             self.current_image_type = image_type
+            self._set_pixel_interaction_hint_visible(image_type)
             self.current_render_backend = (
                 render_info.get("backend") if image_type == "fractal" and render_info else None
             )
@@ -7208,7 +7304,7 @@ class RandomPixelGenerator:
             source_type == "random"
             and _random_video_uses_quality_mode(export_pixel_size, width, height)
         )
-        default_name = default_export_filename(source_type, ".mp4")
+        default_name, export_number = next_export_filename(source_type, ".mp4")
         output_path = filedialog.asksaveasfilename(
             title=f"Export {video_codec} video",
             initialfile=default_name,
@@ -7217,6 +7313,7 @@ class RandomPixelGenerator:
         )
         if not output_path:
             return
+        save_export_sequence_number(export_number)
 
         self.is_exporting_video = True
         video_cancel_control = VideoExportControl()
@@ -7277,7 +7374,7 @@ class RandomPixelGenerator:
         ).start()
 
     def export_gif(self):
-        """Export a preset-resolution animated GIF at 30 FPS."""
+        """Export a preset-resolution animated GIF at the selected frame rate."""
         if (self.is_generating or self.is_exporting_video or self.is_exporting_gif
                 or self.is_batch_generating or self.is_exporting_animation):
             return
@@ -7287,6 +7384,9 @@ class RandomPixelGenerator:
             pixel_size = int(self.pixel_size_var.get())
             duration_seconds = int(self.gif_duration_var.get())
             gif_resolution = normalize_gif_resolution(self.gif_resolution_var.get())
+            gif_fps = normalize_gif_fps(
+                self.gif_fps_var.get() if hasattr(self, "gif_fps_var") else GIF_DEFAULT_FPS
+            )
             if depth not in COLOR_DEPTH_OPTIONS:
                 raise ValueError("Select one of the available color depths: 1, 2, 4, 8, 16 or 24 bits.")
             if not 1 <= pixel_size <= 32:
@@ -7300,11 +7400,17 @@ class RandomPixelGenerator:
             return
         bilinear = bool(self.bilinear_var.get())
         screen_effect = self.applied_screen_effect
+        rotation_var = getattr(self, "rotation_degrees_var", None)
+        direction_var = getattr(self, "rotation_direction_var", None)
+        rotation_degrees = int(rotation_var.get()) if rotation_var is not None else 0
+        rotation_direction = (
+            str(direction_var.get()) if direction_var is not None else "Clockwise"
+        )
 
         gif_width, gif_height = gif_resolution
-        total_frames = duration_seconds * GIF_FPS
+        total_frames = duration_seconds * gif_fps
 
-        default_name = default_export_filename(
+        default_name, export_number = next_export_filename(
             getattr(self, "current_image_type", "random"), ".gif"
         )
         output_path = filedialog.asksaveasfilename(
@@ -7315,10 +7421,12 @@ class RandomPixelGenerator:
         )
         if not output_path:
             return
+        save_export_sequence_number(export_number)
 
         self.is_exporting_gif = True
         self.current_gif_duration = duration_seconds
         self.current_gif_resolution = gif_resolution
+        self.current_gif_fps = gif_fps
         self.current_gif_frames = total_frames
         self._set_action_buttons()
         self.progress.configure(maximum=total_frames, value=0)
@@ -7326,8 +7434,9 @@ class RandomPixelGenerator:
         selected_generator, selected_seed = self._selected_random_settings()
         self.status_var.set(
             f"Exporting GIF: {gif_width} × {gif_height}, "
-            f"{duration_seconds} seconds, {GIF_FPS} FPS ({total_frames} frames), "
+            f"{duration_seconds} seconds, {gif_fps} FPS ({total_frames} frames), "
             f"{depth}-bit source, {pixel_size}×{pixel_size} pixel blocks, "
+            f"rotation: {rotation_degrees}° {rotation_direction.lower()}, "
             f"random generator: {DEFAULT_RANDOM_GENERATOR}, "
             f"screen effect: {screen_effect}..."
         )
@@ -7338,6 +7447,7 @@ class RandomPixelGenerator:
                 output_path, depth, pixel_size, bilinear,
                 duration_seconds, gif_resolution, palette_for_depth(self.low_bit_palettes, depth),
                 screen_effect, selected_generator, selected_seed,
+                rotation_degrees, rotation_direction, gif_fps,
             ),
             daemon=True,
         ).start()
@@ -7346,9 +7456,11 @@ class RandomPixelGenerator:
         self, output_path, depth, pixel_size, bilinear,
         duration_seconds, gif_resolution, custom_palette=None,
         screen_effect="None", random_generator=DEFAULT_RANDOM_GENERATOR,
-        random_seed=None,
+        random_seed=None, rotation_degrees=0, rotation_direction="Clockwise",
+        gif_fps=GIF_DEFAULT_FPS,
     ):
         try:
+            gif_fps = normalize_gif_fps(gif_fps)
             def report_progress(frame_number):
                 self.gif_queue.put(("progress", frame_number))
 
@@ -7364,6 +7476,9 @@ class RandomPixelGenerator:
                 screen_effect=screen_effect,
                 random_generator=random_generator,
                 random_seed=random_seed,
+                rotation_degrees=rotation_degrees,
+                rotation_direction=rotation_direction,
+                fps=gif_fps,
             )
             self.gif_queue.put(("success", output_path))
         except Exception as exc:
@@ -7378,7 +7493,7 @@ class RandomPixelGenerator:
                     self.progress.configure(value=completed)
                     self.status_var.set(
                         f"Encoding GIF: frame {completed}/{self.current_gif_frames} "
-                        f"({completed / GIF_FPS:.2f}/{self.current_gif_duration} seconds)"
+                        f"({completed / self.current_gif_fps:.2f}/{self.current_gif_duration} seconds)"
                     )
                 elif result[0] == "success":
                     self.is_exporting_gif = False
@@ -7390,7 +7505,7 @@ class RandomPixelGenerator:
                         f"Your {self.current_gif_resolution[0]} × "
                         f"{self.current_gif_resolution[1]}, "
                         f"{self.current_gif_duration}-second animated GIF "
-                        f"({self.current_gif_frames} frames, 30 FPS average) has been saved:\n\n"
+                        f"({self.current_gif_frames} frames, {self.current_gif_fps} FPS) has been saved:\n\n"
                         + result[1],
                     )
                     self.progress.pack_forget()
@@ -8306,11 +8421,21 @@ class RandomPixelGenerator:
             width=12,
             state="readonly",
         ).grid(row=10, column=1, sticky="w", padx=10, pady=5)
+        animation_gif_fps_frame = ttk.Frame(window)
+        animation_gif_fps_frame.grid(row=10, column=2, sticky="w", padx=(14, 6), pady=5)
+        ttk.Label(animation_gif_fps_frame, text="GIF frame rate:").grid(
+            row=0, column=0, sticky="w"
+        )
+        theme_colors = getattr(getattr(self, "theme_style", None), "colors", None)
+        self.animation_gif_fps_switch = GIFFrameRateSwitch(
+            animation_gif_fps_frame, self.gif_fps_var, theme_colors
+        )
+        self.animation_gif_fps_switch.grid(row=1, column=0, sticky="w")
         ttk.Label(
             window,
-            text=f"Animated GIF uses {GIF_FPS} FPS and supports durations of {GIF_MIN_SECONDS}–{GIF_MAX_SECONDS} seconds. All 13 standard GIF resolutions are available.",
+            text=f"Choose 25 or 50 FPS for GIF exports. GIF duration supports {GIF_MIN_SECONDS}–{GIF_MAX_SECONDS} seconds. All 13 standard GIF resolutions are available.",
             justify="left",
-        ).grid(row=11, column=0, columnspan=2, sticky="w", padx=14, pady=(2, 8))
+        ).grid(row=11, column=0, columnspan=4, sticky="w", padx=14, pady=(2, 8))
 
         def start_animation():
             try:
@@ -8335,10 +8460,11 @@ class RandomPixelGenerator:
                 animation_bitrate_kbps = _video_bitrate_for_resolution(
                     width, height, VIDEO_DEFAULT_BITRATE_KBPS
                 )
-                filename = default_export_filename("fractal", ".mp4")
+                filename, export_number = next_export_filename("fractal", ".mp4")
                 output_path = filedialog.asksaveasfilename(parent=window, title=f"Save {animation_codec} fractal animation", initialfile=filename, defaultextension=".mp4", filetypes=[("MP4 video (H.264 / H.265)", "*.mp4")])
                 if not output_path:
                     return
+                save_export_sequence_number(export_number)
                 state = dict(self.current_fractal_view_state)
                 _selected_palette = palette_for_depth(self.low_bit_palettes, depth)
                 state["custom_index_palette"] = _selected_palette.tolist() if depth <= 4 and _selected_palette is not None else None
@@ -8365,6 +8491,7 @@ class RandomPixelGenerator:
                 rotation_degrees = int(rotation_var.get())
                 rotation_direction = rotation_direction_var.get()
                 gif_resolution = normalize_gif_resolution(animation_gif_resolution_var.get())
+                gif_fps = normalize_gif_fps(self.gif_fps_var.get())
                 if not GIF_MIN_SECONDS <= duration <= GIF_MAX_SECONDS:
                     raise ValueError(
                         f"Animated GIF duration must be between {GIF_MIN_SECONDS} and "
@@ -8389,7 +8516,7 @@ class RandomPixelGenerator:
                 bilinear = bool(self.bilinear_var.get())
                 rendering_mode = self.rendering_mode_var.get()
                 gif_width, gif_height = gif_resolution
-                filename = default_export_filename("fractal", ".gif")
+                filename, export_number = next_export_filename("fractal", ".gif")
                 output_path = filedialog.asksaveasfilename(
                     parent=window,
                     title="Save animated fractal GIF",
@@ -8399,13 +8526,14 @@ class RandomPixelGenerator:
                 )
                 if not output_path:
                     return
+                save_export_sequence_number(export_number)
                 window.destroy()
                 self._start_fractal_animation_gif_export(
                     output_path, gif_width, gif_height, depth, pixel_size,
                     bilinear, fractal_type, state, duration, zoom,
                     x_ratio, y_ratio, rendering_mode,
                     rotation_degrees, rotation_direction,
-                    self.applied_screen_effect,
+                    self.applied_screen_effect, gif_fps,
                 )
             except Exception as exc:
                 messagebox.showerror("GIF animation settings", str(exc), parent=window)
@@ -8420,22 +8548,23 @@ class RandomPixelGenerator:
         self, output_path, width, height, depth, pixel_size, bilinear,
         fractal_type, view_state, duration, zoom, target_x, target_y,
         rendering_mode, rotation_degrees=0, rotation_direction="Clockwise",
-        screen_effect="None",
+        screen_effect="None", gif_fps=GIF_DEFAULT_FPS,
     ):
+        gif_fps = normalize_gif_fps(gif_fps)
         self.is_exporting_animation = True
         animation_cancel_control = VideoExportControl()
         self.active_video_export_control = animation_cancel_control
         self.current_animation_format = "GIF"
         self.current_animation_gif_resolution = (int(width), int(height))
-        self.current_animation_frames = int(duration) * GIF_FPS
+        self.current_animation_frames = int(duration) * gif_fps
         self.current_animation_duration = int(duration)
-        self.current_animation_fps = GIF_FPS
+        self.current_animation_fps = gif_fps
         self._set_action_buttons()
         self.progress.configure(maximum=self.current_animation_frames, value=0)
         self.progress.pack(fill="x", padx=12, pady=(0, 5))
         self.status_var.set(
             f"Preparing fractal GIF: {fractal_type}, {width}×{height}, "
-            f"{duration}s at {GIF_FPS} FPS..."
+            f"{duration}s at {gif_fps} FPS..."
         )
         threading.Thread(
             target=self._animation_gif_worker,
@@ -8443,7 +8572,7 @@ class RandomPixelGenerator:
                 output_path, width, height, depth, pixel_size, bilinear,
                 fractal_type, view_state, duration, zoom, target_x, target_y,
                 rendering_mode, rotation_degrees, rotation_direction,
-                animation_cancel_control, screen_effect,
+                animation_cancel_control, screen_effect, gif_fps,
             ),
             daemon=True,
         ).start()
@@ -8452,9 +8581,10 @@ class RandomPixelGenerator:
         self, output_path, width, height, depth, pixel_size, bilinear,
         fractal_type, view_state, duration, zoom, target_x, target_y,
         rendering_mode, rotation_degrees=0, rotation_direction="Clockwise",
-        cancel_control=None, screen_effect="None",
+        cancel_control=None, screen_effect="None", gif_fps=GIF_DEFAULT_FPS,
     ):
         try:
+            gif_fps = normalize_gif_fps(gif_fps)
             if cancel_control is not None:
                 cancel_control.check()
 
@@ -8477,6 +8607,7 @@ class RandomPixelGenerator:
                 resolution=(width, height),
                 cancel_control=cancel_control,
                 screen_effect=screen_effect,
+                fps=gif_fps,
             )
             if cancel_control is not None:
                 cancel_control.check()
@@ -8564,7 +8695,7 @@ class RandomPixelGenerator:
                     self.progress.configure(value=frame_number)
                     self.status_var.set(
                         f"Rendering fractal GIF: frame {frame_number}/{self.current_animation_frames} "
-                        f"({frame_number / GIF_FPS:.1f}/{self.current_animation_duration}s)"
+                        f"({frame_number / self.current_animation_fps:.1f}/{self.current_animation_duration}s)"
                     )
                 elif item[0] == "gif_success":
                     _, output_path, render_info = item
@@ -8806,9 +8937,12 @@ class RandomPixelGenerator:
         if self.image is None:
             return
 
+        initial_filename, export_number = next_export_filename(
+            self.current_image_type, ".png"
+        )
         filename = filedialog.asksaveasfilename(
             title="Save generated image",
-            initialfile=default_export_filename(self.current_image_type, ".png"),
+            initialfile=initial_filename,
             defaultextension=".png",
             filetypes=[("PNG image", "*.png"), ("All files", "*.*")],
         )
@@ -8816,6 +8950,7 @@ class RandomPixelGenerator:
             return
 
         try:
+            save_export_sequence_number(export_number)
             self.image.save(filename, "PNG", optimize=False)
             self.status_var.set(f"Saved PNG: {filename}")
         except Exception as exc:
