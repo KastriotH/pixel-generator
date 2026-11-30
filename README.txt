@@ -41,6 +41,10 @@ Features
 - Moving the pixel doubling slider updates the image preview immediately; no regeneration button is needed
 - Screen effect dropdown includes blur, sharpen, posterize, grayscale, sepia, invert, edge detection, emboss, high contrast, vignette and vintage effects
 - Apply Effect refreshes the current preview; Save PNG and all video/GIF export paths use the applied effect
+- Screen Shape dropdown offers Default, Circle, Ellipse, Star, Kite, Triangle, Square, Hexagon, Pentagon, Octagon, Rhombus, Trapezium, Rectangle, Parallelogram, Semi-circle, Heart and Crescent; each non-default shape masks the outside area to black with antialiased edges and preserves natural proportions
+- Screen shape updates the preview immediately and is applied to Random Pixel and Fractal Generator output, including PNG, GIF and video exports; Fractal Animation Studio exports use the same selected shape
+- Rotating MP4 exports rotate the selected shape with the image synchronously; CPU masking uses a parallel Numba integer kernel and OpenCL applies masking inside the GPU rotation kernel
+- During rotating MP4 video exports, the selected screen silhouette rotates synchronously with the image content
 - Choosing a different dropdown value does not change the current image until Apply Effect is pressed
 - The application remembers the main window position between launches
 - Window position is saved automatically after moving the window and when closing the application, in the current user profile
@@ -604,3 +608,23 @@ exports use the selected rate. MP4 frame-rate controls are unchanged.
 50 frames per second with exact 20 ms delays. Both are exact multiples of GIF's
 10 ms centisecond timebase, so exports preserve their selected whole-second
 duration. The 30-second maximum therefore produces up to 1,500 frames at 50 FPS.
+
+Animation & Export Settings: expand "Show Animation & Export Settings" to access Renderer and Video codec, video/GIF duration and frame rate, GIF resolution, and image rotation controls.
+
+
+SCREEN SHAPE (2026-11-30)
+-------------------------
+Added a Screen Shape dropdown with Default, Circle, Ellipse, Star, Kite, Triangle,
+Square, Hexagon, Pentagon, Octagon, Rhombus, Trapezium, Rectangle, Parallelogram,
+Semi-circle, Heart and Crescent. Default preserves the full rectangular image.
+Non-default shapes mask pixels outside their antialiased silhouette to black.
+The selected shape applies to Random Pixel and Fractal Generator previews, PNG
+saves, random GIF/MP4 exports, and Fractal Animation Studio GIF/MP4 exports.
+Rotating MP4 exports rotate the masked image and silhouette together. CPU masking
+uses a parallel Numba integer kernel instead of allocating multiple full-frame
+float arrays; OpenCL video rotation applies the cached shape mask in the same GPU
+kernel that rotates the image, avoiding a separate GPU/CPU round trip.
+
+### Fractal Animation Studio zoom
+
+- The Zoom factor selector includes **0**, meaning no zoom: the current fractal viewport stays fixed for the animation. Rotation and all other animation settings continue to work. Existing positive zoom choices keep their prior behavior.

@@ -10,6 +10,10 @@ Startup fix (2026-11-28): Removed unsupported `bootstyle` options from standard 
 
 The main window includes a visible **Screen effects** dropdown beside the Renderer and Video codec controls. Ordinary image effects remain available. The only CRT-style choices currently shown are **True Scanlines**, **True Scanlines 2x**, **True Scanlines 1+2**, and **True Scanlines 2+3**. Select an effect and press **Apply Effect** to use it in the preview and supported exports. All four scanline effects use OpenCL when available and fall back to matching CPU processing when it is not.
 
+### Screen shape
+
+The main window includes a **Screen shape** dropdown with **Default**, **Circle**, **Ellipse**, **Star**, **Kite**, **Triangle**, **Square**, **Hexagon**, **Pentagon**, **Octagon**, **Rhombus**, **Trapezium**, **Rectangle**, **Parallelogram**, **Semi-circle**, **Heart**, and **Crescent**. The selected shape updates the preview immediately and is applied to Random Pixel and Fractal Generator output, including PNG saves, Random Pixel GIF/MP4 exports, and Fractal Animation Studio GIF/MP4 exports. Non-default shapes mask the area outside the silhouette to black with antialiased edges; all silhouettes preserve their natural proportions. **Default** keeps the full rectangular image. During rotating MP4 and GIF exports, the selected silhouette rotates synchronously with the image content. For non-circular shapes, rotation-aware masking centers the silhouette's alpha centroid on the rotation pivot and fits the shape inside the frame's inscribed circle, preventing vertical drift and edge clipping at all supported angles.
+
 ## Cosmetic layout update (2026-11-28)
 - Moved Screen Effects to the right of Pixel Doubling in the image-settings row.
 - Moved Random Generator to the right of Renderer in the Generate & Export row.
@@ -158,3 +162,27 @@ In Render Pixel mode, the mouse wheel changes pixel doubling (wheel up increases
 - A visible pill-shaped toggle switch appears immediately after the GIF resolution menu in the main window and Fractal Animation Studio; both controls share the same selected rate.
 - Random Pixel GIF and Fractal Animation Studio GIF exports use the selected frame rate. MP4 frame-rate controls are unchanged.
 - 25 FPS uses exact 40 ms frame delays; 50 FPS uses exact 20 ms frame delays, matching GIF's 10 ms timing units and preserving exact selected whole-second durations.
+
+### Animation & Export Settings
+
+The expandable **Show Animation & Export Settings** panel contains the Renderer and Video codec selectors, along with video/GIF duration, frame rate, GIF resolution, GIF frame-rate switch, and image rotation controls.
+
+
+## Screen-shape video rotation and performance refinement (2026-11-30)
+- Fixed masked MP4 exports so the selected screen silhouette is applied to the source image before rotation. The mask and image now rotate together in Random Pixel and Fractal Animation Studio video exports.
+- The OpenCL video rotation kernel now samples the cached screen alpha mask alongside the image, applying mask and rotation in one GPU pass instead of transferring a separately masked frame through the CPU.
+- CPU fallback masking now uses a parallel Numba integer kernel with cached antialiased masks, replacing full-frame float32 conversion, multiplication, clipping and multiple temporary arrays.
+- The selected shape is cached by resolution and shape; unchanged cached masks are not regenerated for each video frame.
+- Added regression coverage for CPU and OpenCL-dispatch paths, mask/image rotation synchronization, and pixel-exact integer alpha blending.
+
+## Rotation-safe screen-shape masks (2026-11-30)
+- Fixed non-circular screen masks drifting away from the rotation pivot and clipping at the top or other frame edges during rotating exports.
+- When rotation is enabled, the mask's alpha centroid is moved to the image center and the silhouette is uniformly fitted inside the frame's inscribed circle with a resampling safety margin.
+- The image and mask continue to rotate together in MP4 and GIF exports. This keeps asymmetric shapes such as Star, Triangle, Kite, Heart, and Crescent centered throughout the rotation.
+- Circle retains its original size because it is rotationally invariant. With rotation disabled, all shapes retain their previous on-screen size and placement.
+- Applied consistently to CPU and OpenCL video paths, Random Pixel GIFs, and Fractal Animation Studio GIF/MP4 exports.
+- Added regression coverage across all non-circular shapes, landscape/portrait/square resolutions, and rotation angles up to 720 degrees.
+
+### Fractal Animation Studio zoom
+
+- The Zoom factor selector includes **0**, meaning no zoom: the current fractal viewport stays fixed for the animation. Rotation and all other animation settings continue to work. Existing positive zoom choices keep their prior behavior.

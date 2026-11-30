@@ -1,5 +1,6 @@
 import json
 import math
+from functools import lru_cache
 import os
 import platform
 import re
@@ -20,7 +21,7 @@ import imageio_ffmpeg
 import numba
 import numpy as np
 from numba import njit, prange
-from PIL import GifImagePlugin, Image, ImageColor, ImageEnhance, ImageFilter, ImageOps, ImageTk
+from PIL import GifImagePlugin, Image, ImageColor, ImageDraw, ImageEnhance, ImageFilter, ImageOps, ImageTk
 from random_generators import DEFAULT_RANDOM_GENERATOR, create_random_generator
 
 try:
@@ -644,7 +645,7 @@ MAX_GALLERY_ITEMS = 250
 BATCH_GENERATION_COUNTS = (100, 1000)
 ANIMATION_DEFAULT_SECONDS = 5
 ANIMATION_DEFAULT_FPS = 30
-ANIMATION_ZOOM_OPTIONS = (2, 5, 10, 25, 50, 100, 250, 500, 1000)
+ANIMATION_ZOOM_OPTIONS = (0, 2, 5, 10, 25, 50, 100, 250, 500, 1000)
 
 
 def get_fractal_workspace_dir():
@@ -1539,6 +1540,8 @@ __kernel void pg_random_rotated_video_frames(
 
 inline float3 pg_read_rgb(
     __global const uchar *input_pixels,
+    __global const uchar *shape_alpha,
+    const int apply_shape_mask,
     const int frame_number,
     const int width,
     const int height,
@@ -1548,13 +1551,20 @@ inline float3 pg_read_rgb(
     if (x < 0 || x >= width || y < 0 || y >= height)
         return (float3)(0.0f, 0.0f, 0.0f);
     const int index = ((frame_number * height + y) * width + x) * 3;
-    return (float3)((float)input_pixels[index],
+    float3 color = (float3)((float)input_pixels[index],
         (float)input_pixels[index + 1], (float)input_pixels[index + 2]);
+    if (apply_shape_mask != 0) {
+        const float alpha = (float)shape_alpha[y * width + x] * (1.0f / 255.0f);
+        color *= alpha;
+    }
+    return color;
 }
 
 __kernel void pg_rotate_rgb_video_frames(
     __global const uchar *input_pixels,
+    __global const uchar *shape_alpha,
     __global uchar *output_pixels,
+    const int apply_shape_mask,
     const int width,
     const int height,
     const int first_frame,
@@ -1584,12 +1594,20 @@ __kernel void pg_rotate_rgb_video_frames(
     const int y0 = (int)floor(sy);
     const float tx = sx - (float)x0;
     const float ty = sy - (float)y0;
-    const float3 c00 = pg_read_rgb(input_pixels, batch_frame, width, height, x0, y0);
+    const float3 c00 = pg_read_rgb(
+        input_pixels, shape_alpha, apply_shape_mask,
+        batch_frame, width, height, x0, y0);
     float3 result = c00;
     if (fabs(angle) > 1.0e-7f) {
-        const float3 c10 = pg_read_rgb(input_pixels, batch_frame, width, height, x0 + 1, y0);
-        const float3 c01 = pg_read_rgb(input_pixels, batch_frame, width, height, x0, y0 + 1);
-        const float3 c11 = pg_read_rgb(input_pixels, batch_frame, width, height, x0 + 1, y0 + 1);
+        const float3 c10 = pg_read_rgb(
+            input_pixels, shape_alpha, apply_shape_mask,
+            batch_frame, width, height, x0 + 1, y0);
+        const float3 c01 = pg_read_rgb(
+            input_pixels, shape_alpha, apply_shape_mask,
+            batch_frame, width, height, x0, y0 + 1);
+        const float3 c11 = pg_read_rgb(
+            input_pixels, shape_alpha, apply_shape_mask,
+            batch_frame, width, height, x0 + 1, y0 + 1);
         result = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
     }
     const int output_index = ((batch_frame * height + y) * width + x) * 3;
@@ -1692,6 +1710,11 @@ class OpenCLFractalRenderer:
             )
             self.rotate_video_kernel = cl.Kernel(
                 self.video_program, "pg_rotate_rgb_video_frames"
+            )
+            self._rotate_shape_mask_key = None
+            self._rotate_shape_mask_buffer = None
+            self._empty_shape_mask_buffer = cl.Buffer(
+                self.context, cl.mem_flags.READ_ONLY, size=1
             )
         except Exception as exc:
             self.video_program = None
@@ -1817,9 +1840,10 @@ class OpenCLFractalRenderer:
 
     def rotate_rgb_batch(
         self, rgb_frames, first_frame, total_frames,
-        rotation_degrees, rotation_direction,
+        rotation_degrees, rotation_direction, screen_shape="Default",
+        rotation_safe=False,
     ):
-        """Rotate one or more RGB frames on the OpenCL device."""
+        """Rotate RGB frames and their mask together, optionally fitting the mask inside the canvas."""
         self._ensure_video_kernels()
         frames = np.ascontiguousarray(rgb_frames, dtype=np.uint8)
         if frames.ndim != 4 or frames.shape[-1] != 3:
@@ -1841,10 +1865,35 @@ class OpenCLFractalRenderer:
             self._rotate_video_buffer_capacity = required_bytes
         input_buffer = self._rotate_video_input_buffer
         output_buffer = self._rotate_video_output_buffer
+        selected_shape = normalize_screen_shape(screen_shape)
+        apply_shape_mask = int(selected_shape != "Default")
+        if apply_shape_mask:
+            mask_rotation_safe = bool(rotation_safe and float(rotation_degrees) > 0.0)
+            mask_key = (width, height, selected_shape, mask_rotation_safe)
+            if (getattr(self, "_rotate_shape_mask_key", None) != mask_key
+                    or getattr(self, "_rotate_shape_mask_buffer", None) is None):
+                alpha_mask = np.ascontiguousarray(
+                    _screen_shape_alpha_mask(
+                        width, height, selected_shape,
+                        rotation_safe=mask_rotation_safe,
+                    ),
+                    dtype=np.uint8,
+                )
+                self._rotate_shape_mask_buffer = cl.Buffer(
+                    self.context, flags.READ_ONLY, size=alpha_mask.nbytes
+                )
+                cl.enqueue_copy(
+                    self.queue, self._rotate_shape_mask_buffer,
+                    alpha_mask, is_blocking=True,
+                )
+                self._rotate_shape_mask_key = mask_key
+            shape_mask_buffer = self._rotate_shape_mask_buffer
+        else:
+            shape_mask_buffer = self._empty_shape_mask_buffer
         cl.enqueue_copy(self.queue, input_buffer, frames, is_blocking=False)
         self.rotate_video_kernel(
             self.queue, (width, height, batch_frames), None,
-            input_buffer, output_buffer,
+            input_buffer, shape_mask_buffer, output_buffer, np.int32(apply_shape_mask),
             np.int32(width), np.int32(height), np.int32(first_frame),
             np.int32(total_frames), np.float32(rotation_degrees),
             np.float32(direction_sign),
@@ -2927,6 +2976,24 @@ def pan_fractal_view(view_state, delta_x, delta_y, display_width, display_height
     return state
 
 
+def normalize_animation_zoom_factor(value):
+    """Map the Animation Studio's 0 option to a neutral (1x) viewport.
+
+    A displayed value of 0 means no zoom movement: the current viewport is
+    retained for every frame. Positive animation zoom values preserve the
+    existing zoom-in behavior.
+    """
+    try:
+        factor = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("Zoom factor must be 0 (no zoom) or greater than 1 and no more than 10,000.") from None
+    if factor == 0.0:
+        return 1.0
+    if 1.0 < factor <= 10000.0:
+        return factor
+    raise ValueError("Zoom factor must be 0 (no zoom) or greater than 1 and no more than 10,000.")
+
+
 def zoom_fractal_view(view_state, cursor_x_ratio, cursor_y_ratio, zoom_factor,
                       image_width, image_height):
     """Zoom toward a normalized preview position while keeping that point fixed."""
@@ -3541,6 +3608,292 @@ SCREEN_EFFECT_OPTIONS = (
     "True Scanlines", "True Scanlines 2x", "True Scanlines 1+2",
     "True Scanlines 2+3",
 )
+
+SCREEN_SHAPE_OPTIONS = (
+    "Default", "Circle", "Ellipse", "Star", "Kite", "Triangle", "Square",
+    "Hexagon", "Pentagon", "Octagon", "Rhombus", "Trapezium", "Rectangle",
+    "Parallelogram", "Semi-circle", "Heart", "Crescent",
+)
+
+
+def normalize_screen_shape(shape="Default"):
+    """Validate a screen-shape selection used by previews and exports."""
+    selected = str(shape or "Default").strip()
+    if selected not in SCREEN_SHAPE_OPTIONS:
+        raise ValueError(
+            "Unsupported screen shape. Choose one of: " + ", ".join(SCREEN_SHAPE_OPTIONS)
+        )
+    return selected
+
+
+def _regular_polygon_vertices(sides, rotation_degrees=-90.0):
+    """Return regular-polygon vertices normalized into a 0..1 square."""
+    angles = np.deg2rad(
+        rotation_degrees + np.arange(sides, dtype=np.float64) * (360.0 / sides)
+    )
+    x = 0.5 + 0.5 * np.cos(angles)
+    y = 0.5 + 0.5 * np.sin(angles)
+    return list(zip(x.tolist(), y.tolist()))
+
+
+def _heart_vertices(samples=160):
+    """Return a smooth, symmetric heart outline with its point facing down."""
+    t = np.linspace(0.0, 2.0 * np.pi, samples, endpoint=False)
+    x = 16.0 * np.sin(t) ** 3
+    y = 13.0 * np.cos(t) - 5.0 * np.cos(2.0 * t) - 2.0 * np.cos(3.0 * t) - np.cos(4.0 * t)
+    # Mathematical y is positive upward; image coordinates are positive downward.
+    x = (x - x.min()) / (x.max() - x.min())
+    y = 1.0 - (y - y.min()) / (y.max() - y.min())
+    return list(zip(x.tolist(), y.tolist()))
+
+
+@lru_cache(maxsize=192)
+def _screen_shape_alpha_mask(width, height, shape="Default", rotation_safe=False):
+    """Return a cached antialiased L-mode mask; optionally fit it for arbitrary-angle rotation."""
+    width, height = int(width), int(height)
+    selected = normalize_screen_shape(shape)
+    rotation_safe = bool(rotation_safe)
+    if width <= 0 or height <= 0:
+        raise ValueError("Screen shape dimensions must be positive.")
+    if selected == "Default":
+        result = np.full((height, width), 255, dtype=np.uint8)
+        result.setflags(write=False)
+        return result
+
+    # Draw at 4x resolution and downsample for clean, antialiased silhouettes.
+    scale = 4
+    high_width, high_height = width * scale, height * scale
+    mask = Image.new("L", (high_width, high_height), 0)
+    draw = ImageDraw.Draw(mask)
+    inset = 0.01
+    if selected == "Circle":
+        diameter = min(high_width, high_height) * (1.0 - inset * 2.0)
+        left = (high_width - diameter) / 2.0
+        top = (high_height - diameter) / 2.0
+        draw.ellipse((left, top, left + diameter, top + diameter), fill=255)
+    elif selected == "Ellipse":
+        draw.ellipse(
+            (
+                high_width * inset, high_height * inset,
+                high_width * (1.0 - inset), high_height * (1.0 - inset),
+            ),
+            fill=255,
+        )
+    else:
+        # Each shape has a natural width/height ratio. Fit that geometry into
+        # the available canvas with a uniform scale so no silhouette is stretched.
+        aspects = {
+            "Star": 1.047, "Kite": 0.72, "Triangle": 1.12, "Square": 1.0,
+            "Hexagon": 0.87, "Pentagon": 1.05, "Octagon": 1.0,
+            "Rhombus": 1.0, "Trapezium": 1.75, "Rectangle": 1.45,
+            "Parallelogram": 1.90, "Semi-circle": 1.90, "Heart": 1.15,
+            "Crescent": 0.50,
+        }
+        aspect = aspects[selected]
+        shape_height = min(high_height * 0.94, (high_width * 0.94) / aspect)
+        shape_width = shape_height * aspect
+        left = (high_width - shape_width) / 2.0
+        top = (high_height - shape_height) / 2.0
+
+        if selected == "Star":
+            # Symmetric five-point star matching the user's reference image.
+            center_x, center_y = (high_width - 1) / 2.0, (high_height - 1) / 2.0
+            half_height = min(high_height, high_width / 1.047) * 0.49
+            reference_vertices = (
+                (0.000, -1.000), (0.251, -0.236), (1.047, -0.236),
+                (0.403, 0.236), (0.649, 1.000), (0.000, 0.529),
+                (-0.649, 1.000), (-0.403, 0.236), (-1.047, -0.236),
+                (-0.251, -0.236),
+            )
+            points = [
+                (center_x + relative_x * half_height,
+                 center_y + relative_y * half_height)
+                for relative_x, relative_y in reference_vertices
+            ]
+            draw.polygon(points, fill=255)
+        elif selected == "Crescent":
+            # Two equal circles offset horizontally create a centered crescent
+            # with its concave opening facing right, like the supplied diagram.
+            diameter = shape_height
+            center_x = (high_width - 1) / 2.0
+            outer_left = center_x - diameter * 0.37
+            draw.ellipse(
+                (outer_left, top, outer_left + diameter, top + diameter),
+                fill=255,
+            )
+            cut_left = outer_left + diameter * 0.50
+            draw.ellipse(
+                (cut_left, top, cut_left + diameter, top + diameter),
+                fill=0,
+            )
+        else:
+            if selected == "Kite":
+                vertices = ((0.50, 0.00), (0.87, 0.28), (0.50, 1.00), (0.13, 0.28))
+            elif selected == "Triangle":
+                vertices = ((0.50, 0.00), (1.00, 1.00), (0.00, 1.00))
+            elif selected == "Square":
+                vertices = ((0.00, 0.00), (1.00, 0.00), (1.00, 1.00), (0.00, 1.00))
+            elif selected == "Hexagon":
+                vertices = _regular_polygon_vertices(6, -90.0)
+            elif selected == "Pentagon":
+                vertices = _regular_polygon_vertices(5, -90.0)
+            elif selected == "Octagon":
+                vertices = _regular_polygon_vertices(8, -67.5)
+            elif selected == "Rhombus":
+                vertices = ((0.50, 0.00), (1.00, 0.50), (0.50, 1.00), (0.00, 0.50))
+            elif selected == "Trapezium":
+                vertices = ((0.22, 0.00), (0.78, 0.00), (1.00, 1.00), (0.00, 1.00))
+            elif selected == "Rectangle":
+                vertices = ((0.00, 0.00), (1.00, 0.00), (1.00, 1.00), (0.00, 1.00))
+            elif selected == "Parallelogram":
+                vertices = ((0.24, 0.00), (1.00, 0.00), (0.76, 1.00), (0.00, 1.00))
+            elif selected == "Semi-circle":
+                arc_angles = np.linspace(np.pi, 0.0, 100)
+                vertices = [(0.0, 1.0)] + [
+                    (0.5 + 0.5 * float(np.cos(angle)),
+                     1.0 - 0.5 * float(np.sin(angle)))
+                    for angle in arc_angles
+                ] + [(1.0, 1.0)]
+            elif selected == "Heart":
+                vertices = _heart_vertices()
+            else:
+                raise ValueError(f"No mask geometry is defined for {selected!r}.")
+
+            points = [
+                (left + float(x) * shape_width, top + float(y) * shape_height)
+                for x, y in vertices
+            ]
+            draw.polygon(points, fill=255)
+
+    result = np.asarray(
+        mask.resize((width, height), Image.Resampling.LANCZOS), dtype=np.uint8
+    ).copy()
+    if selected in {
+        "Star", "Kite", "Triangle", "Square", "Hexagon", "Pentagon", "Octagon",
+        "Rhombus", "Trapezium", "Rectangle", "Parallelogram", "Semi-circle", "Heart",
+    }:
+        # The silhouettes in this set are mirrored around the vertical centerline.
+        # Average mirrored columns to eliminate half-pixel raster asymmetry.
+        mirrored = np.fliplr(result)
+        result = (
+            (result.astype(np.uint16) + mirrored.astype(np.uint16) + 1) // 2
+        ).astype(np.uint8)
+
+    if rotation_safe and selected not in {"Default", "Circle"}:
+        # An asymmetric silhouette's alpha centroid can differ significantly
+        # from the canvas center (for example, a triangle or heart). Rotating
+        # that mask around the canvas center makes it appear to drift vertically
+        # and can clip its tips. Re-center the silhouette on its alpha centroid,
+        # then fit its full radial extent inside the frame's inscribed circle.
+        # This makes the mask share the image's rotation pivot and keeps it fully
+        # visible for every angle through 720 degrees. Circle is already centered
+        # and rotation-invariant, so it retains its normal size.
+        ys, xs = np.nonzero(result)
+        if xs.size:
+            weights = result[ys, xs].astype(np.float64)
+            weight_sum = float(weights.sum())
+            source_center_x = float(np.dot(xs.astype(np.float64), weights) / weight_sum)
+            source_center_y = float(np.dot(ys.astype(np.float64), weights) / weight_sum)
+            target_center_x = (width - 1) * 0.5
+            target_center_y = (height - 1) * 0.5
+            dx = xs.astype(np.float64) - source_center_x
+            dy = ys.astype(np.float64) - source_center_y
+            max_radius = float(np.sqrt(np.max(dx * dx + dy * dy)))
+            safe_radius = max(1.0, min(width, height) * 0.5 - 4.0)
+            shrink = min(1.0, safe_radius / max(max_radius, 1.0e-12))
+            inverse_scale = 1.0 / shrink
+            # PIL's affine transform maps output coordinates back into source
+            # coordinates. The inverse mapping below moves the source alpha
+            # centroid to the canvas center and applies the uniform shrink.
+            affine = (
+                inverse_scale, 0.0, source_center_x - inverse_scale * target_center_x,
+                0.0, inverse_scale, source_center_y - inverse_scale * target_center_y,
+            )
+            result_image = Image.fromarray(result, mode="L").transform(
+                (width, height),
+                Image.Transform.AFFINE,
+                affine,
+                resample=Image.Resampling.BICUBIC,
+                fillcolor=0,
+            )
+            result = np.asarray(result_image, dtype=np.uint8).copy()
+
+    result.setflags(write=False)
+    return result
+
+
+@njit(parallel=True, nogil=True, fastmath=True, cache=False)
+def _apply_screen_shape_mask_numba(frames, alpha):
+    """Apply one cached 8-bit alpha mask to RGB batches without float temporaries."""
+    frame_count, height, width, _channels = frames.shape
+    pixels_per_frame = height * width
+    total_pixels = frame_count * pixels_per_frame
+    source_flat = frames.reshape(-1)
+    output = np.empty_like(frames)
+    output_flat = output.reshape(-1)
+    alpha_flat = alpha.reshape(-1)
+
+    # A flat pixel loop parallelizes well and performs only integer arithmetic.
+    # (value * alpha + 127) // 255 is rounded 8-bit alpha multiplication.
+    for flat_pixel in prange(total_pixels):
+        alpha_value = int(alpha_flat[flat_pixel % pixels_per_frame])
+        source_index = flat_pixel * 3
+        output_flat[source_index] = (int(source_flat[source_index]) * alpha_value + 127) // 255
+        output_flat[source_index + 1] = (int(source_flat[source_index + 1]) * alpha_value + 127) // 255
+        output_flat[source_index + 2] = (int(source_flat[source_index + 2]) * alpha_value + 127) // 255
+    return output
+
+
+def apply_screen_shape_to_rgb_array(frame, screen_shape="Default", rotation_safe=False):
+    """Mask one RGB frame; rotation_safe fits the silhouette for arbitrary-angle rotation."""
+    array = np.asarray(frame, dtype=np.uint8)
+    if array.ndim != 3 or array.shape[2] != 3:
+        raise ValueError("RGB frame must have shape (height, width, 3).")
+    selected = normalize_screen_shape(screen_shape)
+    contiguous = np.ascontiguousarray(array)
+    if selected == "Default":
+        return contiguous.copy()
+    alpha = _screen_shape_alpha_mask(
+        contiguous.shape[1], contiguous.shape[0], selected,
+        rotation_safe=rotation_safe,
+    )
+    result = _apply_screen_shape_mask_numba(
+        contiguous[np.newaxis, ...], np.ascontiguousarray(alpha)
+    )[0]
+    return np.ascontiguousarray(result)
+
+
+def apply_screen_shape_to_rgb_batch(frames, screen_shape="Default", rotation_safe=False):
+    """Apply one screen-shape mask to an RGB batch, optionally fitting it for rotation."""
+    array = np.asarray(frames, dtype=np.uint8)
+    if array.ndim == 3:
+        array = array[np.newaxis, ...]
+    if array.ndim != 4 or array.shape[-1] != 3:
+        raise ValueError("RGB frame batch must have shape (frames, height, width, 3).")
+    selected = normalize_screen_shape(screen_shape)
+    array = np.ascontiguousarray(array)
+    if selected == "Default":
+        return array.copy()
+    alpha = _screen_shape_alpha_mask(
+        array.shape[2], array.shape[1], selected,
+        rotation_safe=rotation_safe,
+    )
+    result = _apply_screen_shape_mask_numba(
+        array, np.ascontiguousarray(alpha)
+    )
+    return np.ascontiguousarray(result)
+
+
+def apply_screen_shape(image, screen_shape="Default", rotation_safe=False):
+    """Return an RGB image clipped to the selected silhouette, optionally fitted for rotation."""
+    selected = normalize_screen_shape(screen_shape)
+    rgb = image.convert("RGB")
+    if selected == "Default":
+        return rgb.copy()
+    result = apply_screen_shape_to_rgb_array(
+        np.asarray(rgb, dtype=np.uint8), selected, rotation_safe=rotation_safe
+    )
+    return Image.fromarray(result, mode="RGB")
 
 
 def _apply_screen_effect_cpu(image, effect="None"): 
@@ -4271,8 +4624,10 @@ def encode_random_h264_video(
     screen_effect="None",
     random_generator=DEFAULT_RANDOM_GENERATOR,
     random_seed=None,
+    screen_shape="Default",
 ):
     """Create an H.264 or H.265 MP4 using PCG64DXSM for every random frame."""
+    screen_shape = normalize_screen_shape(screen_shape)
     width, height, depth = int(width), int(height), int(depth)
     duration_seconds = int(duration_seconds)
     fps = int(fps)
@@ -4332,7 +4687,8 @@ def encode_random_h264_video(
     )
     # PCG64DXSM generates each source frame on the CPU. OpenCL accelerates
     # progressive rotation of those frames on the GPU.
-    if selected_backend == "GPU":
+    if selected_backend == "GPU" or screen_shape != "Default":
+        # GPU or masked paths process frames before piping them to FFmpeg.
         filter_text = _ffmpeg_video_output_filter()
     else:
         filter_text = build_ffmpeg_rotation_filter(
@@ -4387,16 +4743,33 @@ def encode_random_h264_video(
                     for _ in range(batch_count)
                 ], axis=0)
                 if hasattr(renderer, "rotate_rgb_batch"):
-                    if rotation_degrees > 0:
+                    if rotation_degrees > 0 or screen_shape != "Default":
+                        # The OpenCL rotation kernel samples the source mask and
+                        # image together, so the silhouette rotates synchronously.
                         frames = renderer.rotate_rgb_batch(
                             frames, first_frame, total_frames,
                             float(rotation_degrees), rotation_direction,
+                            screen_shape=screen_shape,
+                            rotation_safe=rotation_degrees > 0,
                         )
+                elif screen_shape != "Default":
+                    # Compatibility fallback for renderer adapters without the
+                    # masked OpenCL kernel: mask first, then rotate the pair.
+                    frames = apply_screen_shape_to_rgb_batch(
+                        frames, screen_shape, rotation_safe=rotation_degrees > 0
+                    )
+                    if rotation_degrees > 0:
+                        frames = np.stack([
+                            np.asarray(rotate_video_frame(
+                                Image.fromarray(frame, mode="RGB"),
+                                first_frame + offset, total_frames,
+                                rotation_degrees, rotation_direction,
+                            ), dtype=np.uint8)
+                            for offset, frame in enumerate(frames)
+                        ], axis=0)
                 elif hasattr(renderer, "render_random_video_batch"):
                     # Backward-compatible path for older/fake OpenCL renderer
                     # objects that provide generation but not batch rotation.
-                    # The shipped renderer supports rotate_rgb_batch; frames
-                    # are generated using PCG64DXSM above.
                     legacy_seed = int(rng.integers(0, 2**32, dtype=np.uint32))
                     frames = renderer.render_random_video_batch(
                         width, height, depth, pixel_size, bool(bilinear), palette,
@@ -4404,8 +4777,7 @@ def encode_random_h264_video(
                         float(rotation_degrees), rotation_direction, batch_count,
                     )
                 elif rotation_degrees > 0:
-                    # Preserve the rotation when a limited/mock backend does
-                    # not expose the optional OpenCL batch-rotation method.
+                    # Preserve rotation for limited renderer adapters.
                     frames = np.stack([
                         np.asarray(
                             rotate_video_frame(
@@ -4423,7 +4795,43 @@ def encode_random_h264_video(
                 if progress_callback:
                     progress_callback(first_frame + batch_count)
         else:
-            if screen_effect in CRT_SCREEN_EFFECTS:
+            if screen_shape != "Default":
+                # Apply the cached silhouette to the source first. Rotating this
+                # already-masked frame makes the image and mask move together.
+                batch_size = _opencl_video_batch_size(width, height)
+                for first_frame in range(0, total_frames, batch_size):
+                    if cancel_control is not None:
+                        cancel_control.check()
+                    batch_count = min(batch_size, total_frames - first_frame)
+                    frames = np.stack([
+                        generate_pixelated_frame(
+                            width, height, depth, pixel_size=pixel_size,
+                            rng=rng, palette=palette, bilinear=bilinear,
+                        )
+                        for _ in range(batch_count)
+                    ], axis=0)
+                    frames = apply_screen_shape_to_rgb_batch(
+                        frames, screen_shape, rotation_safe=rotation_degrees > 0
+                    )
+                    if rotation_degrees > 0:
+                        frames = np.stack([
+                            np.asarray(
+                                rotate_video_frame(
+                                    Image.fromarray(frame, mode="RGB"),
+                                    first_frame + offset, total_frames,
+                                    rotation_degrees, rotation_direction,
+                                ), dtype=np.uint8,
+                            )
+                            for offset, frame in enumerate(frames)
+                        ], axis=0)
+                    if screen_effect != "None":
+                        frames = apply_screen_effect_to_rgb_batch(frames, screen_effect)
+                    if cancel_control is not None:
+                        cancel_control.check()
+                    _write_all_to_pipe(process.stdin, np.ascontiguousarray(frames).tobytes())
+                    if progress_callback:
+                        progress_callback(first_frame + batch_count)
+            elif screen_effect in CRT_SCREEN_EFFECTS:
                 # Random pixels are still generated on CPU with PCG64DXSM. Group
                 # the CRT post-process into small batches for efficient OpenCL use.
                 batch_size = _opencl_video_batch_size(width, height)
@@ -4904,8 +5312,10 @@ def encode_fractal_zoom_animation(
     video_codec=VIDEO_DEFAULT_CODEC,
     cancel_control=None,
     screen_effect="None",
+    screen_shape="Default",
 ):
     """Render an H.264 or H.265 zoom journey through the current fractal viewport."""
+    screen_shape = normalize_screen_shape(screen_shape)
     width, height, depth = int(width), int(height), int(depth)
     duration_seconds, fps = int(duration_seconds), int(fps)
     bitrate_kbps = _video_bitrate_for_resolution(width, height, bitrate_kbps)
@@ -4916,8 +5326,7 @@ def encode_fractal_zoom_animation(
     validate_video_dimensions(width, height, video_codec)
     if not isinstance(start_view_state, dict):
         raise ValueError("Generate or load a fractal before creating an animation.")
-    if not 1.0 < float(zoom_factor) <= 10000.0:
-        raise ValueError("Zoom factor must be greater than 1 and no more than 10,000.")
+    animation_zoom_factor = normalize_animation_zoom_factor(zoom_factor)
     if not 1 <= int(pixel_size) <= 32:
         raise ValueError("Pixel size must be between 1x1 and 32x32.")
     if not 0 <= float(rotation_degrees) <= VIDEO_MAX_ROTATION_DEGREES:
@@ -4941,7 +5350,7 @@ def encode_fractal_zoom_animation(
             )
     start_state = dict(start_view_state)
     end_state = zoom_fractal_view(
-        start_state, float(target_x), float(target_y), float(zoom_factor), width, height
+        start_state, float(target_x), float(target_y), animation_zoom_factor, width, height
     )
     total_frames = duration_seconds * fps
     if cancel_control is not None:
@@ -4953,8 +5362,9 @@ def encode_fractal_zoom_animation(
     ffmpeg_exe = encoder_info["ffmpeg"]
 
     gpu_rotation = backend == "GPU"
+    cpu_shape_rotation = screen_shape != "Default" and not gpu_rotation and rotation_degrees > 0
     video_filter = (
-        _ffmpeg_video_output_filter() if gpu_rotation else
+        _ffmpeg_video_output_filter() if gpu_rotation or screen_shape != "Default" else
         build_ffmpeg_rotation_filter(rotation_degrees, rotation_direction, total_frames, fps)
     )
     command = [
@@ -4990,12 +5400,24 @@ def encode_fractal_zoom_animation(
                 rotated = renderer.rotate_rgb_batch(
                     np.asarray(frame, dtype=np.uint8)[np.newaxis, ...],
                     frame_number, total_frames, rotation_degrees, rotation_direction,
+                    screen_shape=screen_shape,
+                    rotation_safe=rotation_degrees > 0,
                 )[0]
                 if cancel_control is not None:
                     cancel_control.check()
                 _write_all_to_pipe(process.stdin, rotated.tobytes())
             else:
-                # FFmpeg performs rotation in its threaded filter graph on the CPU path.
+                # Mask the source frame first; the subsequent rotation moves
+                # both the picture and its screen silhouette synchronously.
+                if screen_shape != "Default":
+                    frame = apply_screen_shape(
+                        frame, screen_shape, rotation_safe=rotation_degrees > 0
+                    )
+                if cpu_shape_rotation:
+                    frame = rotate_video_frame(
+                        frame, frame_number, total_frames,
+                        rotation_degrees, rotation_direction,
+                    )
                 if cancel_control is not None:
                     cancel_control.check()
                 _write_all_to_pipe(process.stdin, frame.tobytes())
@@ -5176,8 +5598,10 @@ def encode_random_gif(
     rotation_degrees=0,
     rotation_direction="Clockwise",
     fps=GIF_DEFAULT_FPS,
+    screen_shape="Default",
 ):
     """Export a GIF whose frame stream comes from PCG64DXSM."""
+    screen_shape = normalize_screen_shape(screen_shape)
     depth = int(depth)
     pixel_size = int(pixel_size)
     duration_seconds = int(duration_seconds)
@@ -5239,6 +5663,9 @@ def encode_random_gif(
                 )
                 for seed in batch_seeds
             ], axis=0)
+            raw_frames = apply_screen_shape_to_rgb_batch(
+                raw_frames, screen_shape, rotation_safe=float(rotation_degrees) > 0.0
+            )
             if float(rotation_degrees) > 0.0:
                 raw_frames = np.stack([
                     rotate_frame_array(frame, batch_start + offset)
@@ -5258,7 +5685,11 @@ def encode_random_gif(
                 rng=create_random_generator(random_generator, int(seed)),
                 palette=palette, bilinear=bilinear,
             )
-            frame = rotate_frame_array(frame, frame_index)
+            frame_image = Image.fromarray(np.ascontiguousarray(frame), mode="RGB")
+            frame_image = apply_screen_shape(
+                frame_image, screen_shape, rotation_safe=float(rotation_degrees) > 0.0
+            )
+            frame = np.asarray(rotate_frame_array(np.asarray(frame_image), frame_index), dtype=np.uint8)
             thumbnail_source = apply_screen_effect(
                 Image.fromarray(np.ascontiguousarray(frame), mode="RGB"), screen_effect
             )
@@ -5286,6 +5717,9 @@ def encode_random_gif(
                     )
                     for seed in batch_seeds
                 ], axis=0)
+                raw_frames = apply_screen_shape_to_rgb_batch(
+                    raw_frames, screen_shape, rotation_safe=float(rotation_degrees) > 0.0
+                )
                 if float(rotation_degrees) > 0.0:
                     raw_frames = np.stack([
                         rotate_frame_array(frame, batch_start + offset)
@@ -5306,7 +5740,11 @@ def encode_random_gif(
                     rng=create_random_generator(random_generator, int(seed)),
                     palette=palette, bilinear=bilinear,
                 )
-                frame = rotate_frame_array(frame, frame_index)
+                frame_image = Image.fromarray(np.ascontiguousarray(frame), mode="RGB")
+                frame_image = apply_screen_shape(
+                    frame_image, screen_shape, rotation_safe=float(rotation_degrees) > 0.0
+                )
+                frame = np.asarray(rotate_frame_array(np.asarray(frame_image), frame_index), dtype=np.uint8)
                 rgb_frame = apply_screen_effect(
                     Image.fromarray(np.ascontiguousarray(frame), mode="RGB"), screen_effect
                 )
@@ -5371,6 +5809,7 @@ def encode_fractal_zoom_animation_gif(
     cancel_control=None,
     screen_effect="None",
     fps=GIF_DEFAULT_FPS,
+    screen_shape="Default",
 ):
     """Render a 25- or 50-FPS fractal zoom/rotation journey as an animated GIF.
 
@@ -5379,6 +5818,7 @@ def encode_fractal_zoom_animation_gif(
     builds one shared global palette; the complete animation is then rendered
     and quantized against that palette so colors remain stable throughout.
     """
+    screen_shape = normalize_screen_shape(screen_shape)
     width, height, depth = int(width), int(height), int(depth)
     duration_seconds = int(duration_seconds)
     gif_width, gif_height = normalize_gif_resolution(resolution)
@@ -5395,8 +5835,7 @@ def encode_fractal_zoom_animation_gif(
         raise ValueError("Pixel size must be between 1x1 and 32x32.")
     if not isinstance(start_view_state, dict):
         raise ValueError("Generate or load a fractal before exporting an animated GIF.")
-    if not 1.0 < float(zoom_factor) <= 10000.0:
-        raise ValueError("Zoom factor must be greater than 1 and no more than 10,000.")
+    animation_zoom_factor = normalize_animation_zoom_factor(zoom_factor)
     if not (0.0 <= float(target_x) <= 1.0 and 0.0 <= float(target_y) <= 1.0):
         raise ValueError("GIF zoom target coordinates must be between 0 and 1.")
     if not 0 <= float(rotation_degrees) <= VIDEO_MAX_ROTATION_DEGREES:
@@ -5411,7 +5850,7 @@ def encode_fractal_zoom_animation_gif(
     )
     start_state = dict(start_view_state)
     end_state = zoom_fractal_view(
-        start_state, float(target_x), float(target_y), float(zoom_factor),
+        start_state, float(target_x), float(target_y), animation_zoom_factor,
         gif_width, gif_height,
     )
     total_frames = duration_seconds * fps
@@ -5438,6 +5877,9 @@ def encode_fractal_zoom_animation_gif(
         frame = pixelate_image(
             image, render_pixel_size, bilinear=bilinear
         ).convert("RGB")
+        frame = apply_screen_shape(
+            frame, screen_shape, rotation_safe=float(rotation_degrees) > 0.0
+        )
         frame = rotate_video_frame(
             frame,
             frame_index,
@@ -5636,6 +6078,8 @@ class RandomPixelGenerator:
         self.bilinear_var = tk.BooleanVar(value=False)  # Retained internally for older render helpers.
         self.screen_effect_var = tk.StringVar(value="None")
         self.applied_screen_effect = "None"
+        self.screen_shape_var = tk.StringVar(value="Default")
+        self.applied_screen_shape = "Default"
         self.pixel_size_var = tk.IntVar(value=1)
         self.pixel_size_label_var = tk.StringVar(value="1×1")
         self.fps_index_var = tk.IntVar(value=1)  # 0=30, 1=60, 2=120 FPS
@@ -5767,7 +6211,8 @@ class RandomPixelGenerator:
         self.cancel_video_button.pack_forget()
 
         # Continue the action row immediately after Export GIF with the
-        # Fractal type, Renderer, Video codec and Screen effects controls.
+        # Fractal type and Screen effects controls. Renderer and Video codec
+        # live in the expandable Animation & Export Settings panel below.
         fractal_controls_frame = ttk.Frame(primary_actions_frame)
         fractal_controls_frame.pack(side="left", padx=(0, 4), pady=0)
 
@@ -5784,31 +6229,12 @@ class RandomPixelGenerator:
             "<<ComboboxSelected>>", self._on_fractal_type_change
         )
 
-        ttk.Label(fractal_controls_frame, text="Renderer:").pack(side="left", padx=(0, 4))
-        self.rendering_mode_combo = ttk.Combobox(
-            fractal_controls_frame,
-            textvariable=self.rendering_mode_var,
-            values=RENDERING_MODE_OPTIONS,
-            width=9,
-            state="readonly",
-        )
-        self.rendering_mode_combo.pack(side="left", padx=(0, 8))
-        self.rendering_mode_combo.bind(
-            "<<ComboboxSelected>>", self._on_rendering_mode_change
-        )
+        # Renderer and video codec are configured in the expandable
+        # Animation & Export Settings panel below, keeping the main action row
+        # focused on generation type and screen effects.
 
-        ttk.Label(fractal_controls_frame, text="Video codec:").pack(side="left", padx=(0, 4))
-        self.video_codec_combo = ttk.Combobox(
-            fractal_controls_frame,
-            textvariable=self.video_codec_var,
-            values=VIDEO_CODEC_OPTIONS,
-            width=14,
-            state="readonly",
-        )
-        self.video_codec_combo.pack(side="left", padx=(0, 8))
-
-        # The screen-shader menu follows the codec immediately and retains all
-        # existing image effects plus CRT/retro-display shader-style effects.
+        # The screen-effects menu remains on the main action row, next to the
+        # Fractal type selector for quick access.
         ttk.Label(fractal_controls_frame, text="Screen effects:").pack(side="left", padx=(0, 4))
         self.effect_combo = ttk.Combobox(
             fractal_controls_frame,
@@ -5822,6 +6248,19 @@ class RandomPixelGenerator:
             fractal_controls_frame, text="Apply Effect", command=self._on_screen_effect_apply
         )
         self.apply_effect_button.pack(side="left", padx=(0, 7))
+
+        ttk.Label(fractal_controls_frame, text="Screen shape:").pack(side="left", padx=(0, 4))
+        self.screen_shape_combo = ttk.Combobox(
+            fractal_controls_frame,
+            textvariable=self.screen_shape_var,
+            values=SCREEN_SHAPE_OPTIONS,
+            width=9,
+            state="readonly",
+        )
+        self.screen_shape_combo.pack(side="left", padx=(0, 7))
+        self.screen_shape_combo.bind(
+            "<<ComboboxSelected>>", self._on_screen_shape_change
+        )
 
         self.reset_view_button = ttk.Button(
             fractal_controls_frame,
@@ -5860,8 +6299,40 @@ class RandomPixelGenerator:
         self.video_controls_frame = video_controls_frame
         self.video_controls_toggle = video_controls_toggle
 
+        renderer_codec_frame = ttk.Frame(video_controls_frame)
+        renderer_codec_frame.grid(row=0, column=0, columnspan=7, sticky="w", pady=(0, 8))
+
+        renderer_frame = ttk.Frame(renderer_codec_frame)
+        renderer_frame.pack(side="left", padx=(0, 18), anchor="nw")
+        ttk.Label(renderer_frame, text="Renderer:").pack(anchor="w")
+        self.rendering_mode_combo = ttk.Combobox(
+            renderer_frame,
+            textvariable=self.rendering_mode_var,
+            values=RENDERING_MODE_OPTIONS,
+            width=12,
+            state="readonly",
+        )
+        self.rendering_mode_combo.pack(anchor="w")
+        self.rendering_mode_combo.bind(
+            "<<ComboboxSelected>>", self._on_rendering_mode_change
+        )
+
+        video_codec_frame = ttk.Frame(renderer_codec_frame)
+        video_codec_frame.pack(side="left", padx=(0, 18), anchor="nw")
+        ttk.Label(video_codec_frame, text="Video codec:").pack(anchor="w")
+        self.video_codec_combo = ttk.Combobox(
+            video_codec_frame,
+            textvariable=self.video_codec_var,
+            values=VIDEO_CODEC_OPTIONS,
+            width=14,
+            state="readonly",
+        )
+        self.video_codec_combo.pack(anchor="w")
+
+        # Renderer and codec are placed first in this panel so they are easy
+        # to find together with animation/export settings.
         duration_frame = ttk.Frame(video_controls_frame)
-        duration_frame.grid(row=0, column=0, padx=(0, 10), sticky="nw")
+        duration_frame.grid(row=1, column=0, padx=(0, 10), sticky="nw")
         ttk.Label(duration_frame, text="Video duration:").grid(
             row=0, column=0, sticky="w"
         )
@@ -5890,7 +6361,7 @@ class RandomPixelGenerator:
         ttk.Label(duration_frame, text="60 s").grid(row=2, column=0, sticky="e")
 
         fps_frame = ttk.Frame(video_controls_frame)
-        fps_frame.grid(row=0, column=1, padx=(0, 0), sticky="nw")
+        fps_frame.grid(row=1, column=1, padx=(0, 0), sticky="nw")
         ttk.Label(fps_frame, text="Video frame rate:").grid(
             row=0, column=0, sticky="w"
         )
@@ -5915,7 +6386,7 @@ class RandomPixelGenerator:
         )
 
         gif_duration_frame = ttk.Frame(video_controls_frame)
-        gif_duration_frame.grid(row=0, column=2, padx=(18, 0), sticky="nw")
+        gif_duration_frame.grid(row=1, column=2, padx=(18, 0), sticky="nw")
         ttk.Label(gif_duration_frame, text="GIF duration:").grid(
             row=0, column=0, sticky="w"
         )
@@ -5946,7 +6417,7 @@ class RandomPixelGenerator:
         )
 
         gif_resolution_frame = ttk.Frame(video_controls_frame)
-        gif_resolution_frame.grid(row=0, column=3, padx=(18, 0), sticky="nw")
+        gif_resolution_frame.grid(row=1, column=3, padx=(18, 0), sticky="nw")
         ttk.Label(gif_resolution_frame, text="GIF resolution:").grid(
             row=0, column=0, sticky="w"
         )
@@ -5962,7 +6433,7 @@ class RandomPixelGenerator:
         # The GIF frame-rate selector follows GIF resolution and controls both
         # standard GIF and Fractal Animation Studio GIF exports.
         gif_fps_frame = ttk.Frame(video_controls_frame)
-        gif_fps_frame.grid(row=0, column=4, padx=(14, 0), sticky="nw")
+        gif_fps_frame.grid(row=1, column=4, padx=(14, 0), sticky="nw")
         ttk.Label(gif_fps_frame, text="GIF frame rate:").grid(
             row=0, column=0, sticky="w"
         )
@@ -5975,7 +6446,7 @@ class RandomPixelGenerator:
         # Image Rotation before Rotation Direction.
         rotation_controls_frame = ttk.Frame(video_controls_frame)
         rotation_controls_frame.grid(
-            row=0, column=5, padx=(14, 0), pady=(0, 0), sticky="nw"
+            row=1, column=5, padx=(14, 0), pady=(0, 0), sticky="nw"
         )
 
         rotation_frame = ttk.Frame(rotation_controls_frame)
@@ -6778,6 +7249,22 @@ class RandomPixelGenerator:
         else:
             self.status_var.set(f"Screen effect selected: {selected}. Generate an image to preview it.")
 
+    def _on_screen_shape_change(self, _event=None):
+        """Apply the selected screen silhouette immediately to the preview and exports."""
+        try:
+            selected = normalize_screen_shape(self.screen_shape_var.get())
+        except ValueError as exc:
+            messagebox.showerror("Screen shape", str(exc))
+            self.screen_shape_var.set(self.applied_screen_shape)
+            return
+        self.applied_screen_shape = selected
+        if self.base_image is not None:
+            self._refresh_image_preview()
+            outside = "black outside the shape" if selected != "Default" else "full rectangular image"
+            self.status_var.set(f"Screen shape: {selected} ({outside}).")
+        else:
+            self.status_var.set(f"Screen shape selected: {selected}. Generate an image to preview it.")
+
     def _refresh_image_preview(self):
         if self.base_image is not None and not self.is_generating:
             try:
@@ -6786,7 +7273,8 @@ class RandomPixelGenerator:
                     int(self.pixel_size_var.get()),
                     bilinear=bool(self.bilinear_var.get()),
                 )
-                self.image = apply_screen_effect(pixelated, self.applied_screen_effect)
+                effected = apply_screen_effect(pixelated, self.applied_screen_effect)
+                self.image = apply_screen_shape(effected, getattr(self, "applied_screen_shape", "Default"))
                 self.show_preview()
                 self._update_image_status()
                 self.save_button.configure(state="normal")
@@ -6798,7 +7286,10 @@ class RandomPixelGenerator:
             return
         width, height = self.base_image.size
         pixel_size = int(self.pixel_size_var.get())
-        render_mode = f"Effect: {self.applied_screen_effect}"
+        render_mode = (
+            f"Effect: {self.applied_screen_effect} | "
+            f"Screen shape: {getattr(self, 'applied_screen_shape', 'Default')}"
+        )
         source_label = (
             f"{self.current_fractal_type} fractal"
             if self.current_image_type == "fractal"
@@ -7368,7 +7859,7 @@ class RandomPixelGenerator:
                 rotation_direction, export_depth, export_pixel_size,
                 export_bilinear, self.rendering_mode_var.get(), video_codec,
                 video_cancel_control, self.applied_screen_effect, None,
-                selected_generator, selected_seed,
+                selected_generator, selected_seed, getattr(self, "applied_screen_shape", "Default"),
             ),
             daemon=True,
         ).start()
@@ -7448,6 +7939,7 @@ class RandomPixelGenerator:
                 duration_seconds, gif_resolution, palette_for_depth(self.low_bit_palettes, depth),
                 screen_effect, selected_generator, selected_seed,
                 rotation_degrees, rotation_direction, gif_fps,
+                getattr(self, "applied_screen_shape", "Default"),
             ),
             daemon=True,
         ).start()
@@ -7457,7 +7949,7 @@ class RandomPixelGenerator:
         duration_seconds, gif_resolution, custom_palette=None,
         screen_effect="None", random_generator=DEFAULT_RANDOM_GENERATOR,
         random_seed=None, rotation_degrees=0, rotation_direction="Clockwise",
-        gif_fps=GIF_DEFAULT_FPS,
+        gif_fps=GIF_DEFAULT_FPS, screen_shape="Default",
     ):
         try:
             gif_fps = normalize_gif_fps(gif_fps)
@@ -7479,6 +7971,7 @@ class RandomPixelGenerator:
                 rotation_degrees=rotation_degrees,
                 rotation_direction=rotation_direction,
                 fps=gif_fps,
+                screen_shape=screen_shape,
             )
             self.gif_queue.put(("success", output_path))
         except Exception as exc:
@@ -7551,6 +8044,7 @@ class RandomPixelGenerator:
         custom_palette=None,
         random_generator=DEFAULT_RANDOM_GENERATOR,
         random_seed=None,
+        screen_shape="Default",
     ):
         try:
             if cancel_control is not None:
@@ -7581,6 +8075,7 @@ class RandomPixelGenerator:
                     screen_effect=screen_effect,
                     random_generator=random_generator,
                     random_seed=random_seed,
+                    screen_shape=screen_shape,
                 )
             else:
                 video_info = encode_rotating_image_h264_video(
@@ -7731,6 +8226,7 @@ class RandomPixelGenerator:
             "pixel_size": int(self.pixel_size_var.get()),
             "bilinear": bool(self.bilinear_var.get()),
             "screen_effect": self.applied_screen_effect,
+            "screen_shape": self.applied_screen_shape,
         }
         self.bookmarks.append(record)
         try:
@@ -7767,6 +8263,10 @@ class RandomPixelGenerator:
         if saved_effect in SCREEN_EFFECT_OPTIONS:
             self.applied_screen_effect = saved_effect
             self.screen_effect_var.set(saved_effect)
+        saved_shape = str(record.get("screen_shape", self.applied_screen_shape))
+        if saved_shape in SCREEN_SHAPE_OPTIONS:
+            self.applied_screen_shape = saved_shape
+            self.screen_shape_var.set(saved_shape)
         # Legacy bookmark random-generator and random-seed values are ignored;
         # the application now uses PCG64DXSM exclusively.
         state["fractal_type"] = fractal_type
@@ -7849,6 +8349,7 @@ class RandomPixelGenerator:
             "pixel_size": int(self.pixel_size_var.get()),
             "bilinear": bool(self.bilinear_var.get()),
             "screen_effect": self.applied_screen_effect,
+            "screen_shape": self.applied_screen_shape,
             "palette_name": self.active_palette_name,
             "render_backend": self.current_render_backend,
             "render_seconds": self.current_render_seconds,
@@ -8374,7 +8875,7 @@ class RandomPixelGenerator:
         ttk.Spinbox(window, from_=1, to=60, textvariable=duration_var, width=12).grid(row=1, column=1, sticky="w", padx=10, pady=5)
         ttk.Label(window, text="Frame rate:").grid(row=2, column=0, sticky="w", padx=14, pady=5)
         ttk.Combobox(window, textvariable=fps_var, values=["30", "60", "120"], width=10, state="readonly").grid(row=2, column=1, sticky="w", padx=10, pady=5)
-        ttk.Label(window, text="Zoom factor:").grid(row=3, column=0, sticky="w", padx=14, pady=5)
+        ttk.Label(window, text="Zoom factor (0 = no zoom):").grid(row=3, column=0, sticky="w", padx=14, pady=5)
         ttk.Combobox(window, textvariable=zoom_var, values=[str(v) for v in ANIMATION_ZOOM_OPTIONS], width=10, state="readonly").grid(row=3, column=1, sticky="w", padx=10, pady=5)
         ttk.Label(window, text="Target position X (%):").grid(row=4, column=0, sticky="w", padx=14, pady=5)
         ttk.Spinbox(window, from_=0, to=100, textvariable=target_x_var, width=12).grid(row=4, column=1, sticky="w", padx=10, pady=5)
@@ -8447,8 +8948,9 @@ class RandomPixelGenerator:
                 rotation_degrees = int(rotation_var.get())
                 rotation_direction = rotation_direction_var.get()
                 animation_codec = animation_codec_var.get()
-                if not 1 <= duration <= 60 or fps not in VIDEO_FPS_OPTIONS or not 1 < zoom <= 10000:
-                    raise ValueError("Check duration, frame rate and zoom factor.")
+                if not 1 <= duration <= 60 or fps not in VIDEO_FPS_OPTIONS:
+                    raise ValueError("Check duration and frame rate.")
+                normalize_animation_zoom_factor(zoom)
                 if not 0 <= rotation_degrees <= VIDEO_MAX_ROTATION_DEGREES or rotation_direction not in ("Clockwise", "Counterclockwise"):
                     raise ValueError("Check the rotation angle and direction.")
                 if not (0 <= x_ratio <= 1 and 0 <= y_ratio <= 1):
@@ -8477,7 +8979,7 @@ class RandomPixelGenerator:
                     fractal_type, state, duration, fps, zoom, x_ratio, y_ratio,
                     rendering_mode, rotation_degrees, rotation_direction,
                     animation_codec, animation_bitrate_kbps,
-                    self.applied_screen_effect,
+                    self.applied_screen_effect, getattr(self, "applied_screen_shape", "Default"),
                 )
             except Exception as exc:
                 messagebox.showerror("Animation settings", str(exc), parent=window)
@@ -8497,8 +8999,7 @@ class RandomPixelGenerator:
                         f"Animated GIF duration must be between {GIF_MIN_SECONDS} and "
                         f"{GIF_MAX_SECONDS} seconds. Reduce the duration before exporting GIF."
                     )
-                if not 1 < zoom <= 10000:
-                    raise ValueError("Zoom factor must be greater than 1 and no more than 10,000.")
+                normalize_animation_zoom_factor(zoom)
                 if not 0 <= rotation_degrees <= VIDEO_MAX_ROTATION_DEGREES:
                     raise ValueError("Rotation angle must be between 0 and 720 degrees.")
                 if rotation_direction not in ("Clockwise", "Counterclockwise"):
@@ -8533,7 +9034,7 @@ class RandomPixelGenerator:
                     bilinear, fractal_type, state, duration, zoom,
                     x_ratio, y_ratio, rendering_mode,
                     rotation_degrees, rotation_direction,
-                    self.applied_screen_effect, gif_fps,
+                    self.applied_screen_effect, gif_fps, getattr(self, "applied_screen_shape", "Default"),
                 )
             except Exception as exc:
                 messagebox.showerror("GIF animation settings", str(exc), parent=window)
@@ -8548,7 +9049,7 @@ class RandomPixelGenerator:
         self, output_path, width, height, depth, pixel_size, bilinear,
         fractal_type, view_state, duration, zoom, target_x, target_y,
         rendering_mode, rotation_degrees=0, rotation_direction="Clockwise",
-        screen_effect="None", gif_fps=GIF_DEFAULT_FPS,
+        screen_effect="None", gif_fps=GIF_DEFAULT_FPS, screen_shape="Default",
     ):
         gif_fps = normalize_gif_fps(gif_fps)
         self.is_exporting_animation = True
@@ -8572,7 +9073,7 @@ class RandomPixelGenerator:
                 output_path, width, height, depth, pixel_size, bilinear,
                 fractal_type, view_state, duration, zoom, target_x, target_y,
                 rendering_mode, rotation_degrees, rotation_direction,
-                animation_cancel_control, screen_effect, gif_fps,
+                animation_cancel_control, screen_effect, gif_fps, screen_shape,
             ),
             daemon=True,
         ).start()
@@ -8582,6 +9083,7 @@ class RandomPixelGenerator:
         fractal_type, view_state, duration, zoom, target_x, target_y,
         rendering_mode, rotation_degrees=0, rotation_direction="Clockwise",
         cancel_control=None, screen_effect="None", gif_fps=GIF_DEFAULT_FPS,
+        screen_shape="Default",
     ):
         try:
             gif_fps = normalize_gif_fps(gif_fps)
@@ -8608,6 +9110,7 @@ class RandomPixelGenerator:
                 cancel_control=cancel_control,
                 screen_effect=screen_effect,
                 fps=gif_fps,
+                screen_shape=screen_shape,
             )
             if cancel_control is not None:
                 cancel_control.check()
@@ -8623,7 +9126,7 @@ class RandomPixelGenerator:
                 _remove_incomplete_video_file(output_path)
                 self.animation_queue.put(("gif_error", str(exc)))
 
-    def _start_fractal_animation_export(self, output_path, width, height, depth, pixel_size, bilinear, fractal_type, view_state, duration, fps, zoom, target_x, target_y, rendering_mode, rotation_degrees=0, rotation_direction="Clockwise", video_codec=VIDEO_DEFAULT_CODEC, bitrate_kbps=VIDEO_DEFAULT_BITRATE_KBPS, screen_effect="None"):
+    def _start_fractal_animation_export(self, output_path, width, height, depth, pixel_size, bilinear, fractal_type, view_state, duration, fps, zoom, target_x, target_y, rendering_mode, rotation_degrees=0, rotation_direction="Clockwise", video_codec=VIDEO_DEFAULT_CODEC, bitrate_kbps=VIDEO_DEFAULT_BITRATE_KBPS, screen_effect="None", screen_shape="Default"):
         self.is_exporting_animation = True
         animation_cancel_control = VideoExportControl()
         self.active_video_export_control = animation_cancel_control
@@ -8639,11 +9142,11 @@ class RandomPixelGenerator:
         self.status_var.set(f"Preparing {fractal_type} zoom animation: {width}×{height}, {duration}s at {fps} FPS...")
         threading.Thread(
             target=self._animation_worker,
-            args=(output_path, width, height, depth, pixel_size, bilinear, fractal_type, view_state, duration, fps, zoom, target_x, target_y, rendering_mode, rotation_degrees, rotation_direction, video_codec, bitrate_kbps, animation_cancel_control, screen_effect),
+            args=(output_path, width, height, depth, pixel_size, bilinear, fractal_type, view_state, duration, fps, zoom, target_x, target_y, rendering_mode, rotation_degrees, rotation_direction, video_codec, bitrate_kbps, animation_cancel_control, screen_effect, screen_shape),
             daemon=True,
         ).start()
 
-    def _animation_worker(self, output_path, width, height, depth, pixel_size, bilinear, fractal_type, view_state, duration, fps, zoom, target_x, target_y, rendering_mode, rotation_degrees=0, rotation_direction="Clockwise", video_codec=VIDEO_DEFAULT_CODEC, bitrate_kbps=VIDEO_DEFAULT_BITRATE_KBPS, cancel_control=None, screen_effect="None"):
+    def _animation_worker(self, output_path, width, height, depth, pixel_size, bilinear, fractal_type, view_state, duration, fps, zoom, target_x, target_y, rendering_mode, rotation_degrees=0, rotation_direction="Clockwise", video_codec=VIDEO_DEFAULT_CODEC, bitrate_kbps=VIDEO_DEFAULT_BITRATE_KBPS, cancel_control=None, screen_effect="None", screen_shape="Default"):
         try:
             if cancel_control is not None:
                 cancel_control.check()
@@ -8661,6 +9164,7 @@ class RandomPixelGenerator:
                 bitrate_kbps=bitrate_kbps,
                 cancel_control=cancel_control,
                 screen_effect=screen_effect,
+                screen_shape=screen_shape,
             )
             if cancel_control is not None:
                 cancel_control.check()
@@ -8888,6 +9392,8 @@ class RandomPixelGenerator:
         self.depth_combo.configure(state="disabled" if busy else "readonly")
         self.effect_combo.configure(state="disabled" if busy else "readonly")
         self.apply_effect_button.configure(state="disabled" if busy else "normal")
+        if hasattr(self, "screen_shape_combo"):
+            self.screen_shape_combo.configure(state="disabled" if busy else "readonly")
         if hasattr(self, "fractal_tools_menu_button"):
             self.fractal_tools_menu_button.configure(state="disabled" if busy else "normal")
         self.save_button.configure(
