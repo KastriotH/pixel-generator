@@ -8445,7 +8445,14 @@ class RandomPixelGenerator:
         window = tk.Toplevel(self.root)
         window.title("Custom Low-Bit Color Palettes")
         window.transient(self.root)
-        window.geometry("560x430")
+        # The one-bit palette contains only two swatches and can use the
+        # compact dialog width. Two- and four-bit palettes use four columns
+        # of swatches, so the dialog expands to show the entire grid rather
+        # than clipping its right-hand columns.
+        # Start with a comfortable size; repaint() will expand the height
+        # to the actual requested content size after all palette controls
+        # and the bottom action buttons have been created.
+        window.geometry("560x500")
         window.resizable(False, False)
         depth_var = tk.StringVar(value=self.depth_var.get() if self.depth_var.get() in ("1", "2", "4") else "1")
         preset_var = tk.StringVar(value="Custom")
@@ -8468,13 +8475,70 @@ class RandomPixelGenerator:
         ttk.Label(window, textvariable=status_var).grid(row=4, column=0, columnspan=4, padx=10, sticky="w")
 
         def current_depth(): return int(depth_var.get())
+
+        def keep_dialog_visible():
+            """Keep the transient palette editor in front after native combo popups close.
+
+            On some Windows/Tk combinations, resizing a transient Toplevel from
+            a ComboboxSelected callback can leave it behind its owner. It then
+            looks as though the editor disappeared even though it still exists.
+            Reassert visibility after Tk has completed the selection event.
+            """
+            try:
+                if not window.winfo_exists():
+                    return
+                if window.state() == "withdrawn":
+                    window.deiconify()
+                window.lift()
+            except tk.TclError:
+                # The user may have closed the dialog while an idle callback
+                # was pending.
+                return
+
         def repaint():
             for w in palette_frame.winfo_children(): w.destroy()
             swatch_buttons.clear()
+            # Two colors fit comfortably in two columns at 1-bit depth.
+            # The 4-color and 16-color palettes use four columns, which need
+            # a wider top-level window to keep every swatch fully visible.
+            columns = 2 if current_depth() == 1 else 4
             for i, color in enumerate(colors):
                 btn = tk.Button(palette_frame, text=f"{i}: #{color[0]:02X}{color[1]:02X}{color[2]:02X}", bg="#%02X%02X%02X" % tuple(color), fg=("white" if sum(color)<380 else "black"), width=17, height=2, command=lambda idx=i: edit_color(idx))
-                btn.grid(row=i//4, column=i%4, padx=4, pady=4)
+                btn.grid(row=i//columns, column=i%columns, padx=4, pady=4)
                 swatch_buttons.append(btn)
+            # Measure the actual requested width after the swatches have
+            # been created. This adapts to Windows DPI scaling and the active
+            # Tk font while preserving the original compact 1-bit dialog.
+            window.update_idletasks()
+            required_width = max(
+                560,
+                palette_frame.winfo_reqwidth() + 24,
+                window.winfo_reqwidth(),
+            )
+            # The old fixed 430px height clipped the palette name/status
+            # area and the Apply & Save / Close buttons on Windows, especially
+            # with larger DPI scaling or themed fonts. Use the complete
+            # requested height after the swatches have settled, while keeping
+            # the dialog within the current display's usable bounds.
+            required_height = max(470, window.winfo_reqheight() + 8)
+            screen_height = window.winfo_screenheight()
+            available_height = max(360, screen_height - 80)
+            dialog_height = min(required_height, available_height)
+            window.geometry(f"{required_width}x{dialog_height}")
+            # If a low-resolution display cannot fit the requested content,
+            # allow vertical resizing instead of permanently locking the
+            # bottom controls outside the visible client area.
+            window.resizable(False, required_height > available_height)
+            window.update_idletasks()
+            # Keep the whole dialog on-screen after it grows vertically.
+            x = max(0, min(window.winfo_x(), window.winfo_screenwidth() - required_width))
+            y = max(0, min(window.winfo_y(), screen_height - dialog_height - 40))
+            window.geometry(f"{required_width}x{dialog_height}+{x}+{y}")
+            # Geometry changes initiated by a native ttk combobox selection
+            # can cause a transient window to lose the foreground on Windows.
+            # Restore it after the current event has completely unwound.
+            window.after_idle(keep_dialog_visible)
+
         def edit_color(index):
             old = "#%02X%02X%02X" % tuple(colors[index])
             _rgb, picked = colorchooser.askcolor(color=old, parent=window, title=f"Edit palette color {index}")
@@ -8498,6 +8562,8 @@ class RandomPixelGenerator:
                 colors[:] = list(entry.get("colors", [])) if len(entry.get("colors", [])) == (1 << d) else [ImageColor.getrgb(c) for c in LOW_BIT_PALETTE_PRESETS["Black & White"][d]]
                 name_var.set(entry.get("name", "Custom") if entry else "Custom")
             repaint()
+            window.after_idle(keep_dialog_visible)
+
         def save_apply():
             d = current_depth()
             if len(colors) != 1 << d:
