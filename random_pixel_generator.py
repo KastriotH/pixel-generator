@@ -706,6 +706,70 @@ def palette_for_depth(palettes, depth):
     return None
 
 
+def indexed_palette_from_image(image, depth):
+    """Return the exact indexed RGB palette stored on a generated source image.
+
+    Random pixel generation creates its palette once for the PNG preview. Video
+    and GIF exporters must reuse that palette rather than generating a new one,
+    otherwise the same project appears with unrelated colors in each format.
+    """
+    try:
+        depth = int(depth)
+    except (TypeError, ValueError):
+        return None
+    if image is None or depth not in (1, 2, 4, 8):
+        return None
+    if getattr(image, "mode", None) != "P":
+        return None
+    try:
+        raw_palette = image.getpalette()
+        color_count = 1 << depth
+        if not raw_palette or len(raw_palette) < color_count * 3:
+            return None
+        palette = np.asarray(raw_palette[:color_count * 3], dtype=np.uint8)
+        if palette.size != color_count * 3:
+            return None
+        return np.ascontiguousarray(palette.reshape(color_count, 3))
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def merge_gif_palette_preserving_source(source_palette, sampled_palette):
+    """Keep exact indexed source colors first, then fill remaining GIF slots.
+
+    The sampled palette can contain antialiased mask/effect colors. Prefixing it
+    with the original source palette prevents median-cut sampling from changing
+    the actual colors used by the generated PNG, while still leaving room for
+    black mask areas and processed edge colors when fewer than 256 source colors
+    are in use.
+    """
+    if source_palette is None:
+        return sampled_palette
+    source = np.asarray(source_palette, dtype=np.uint8)
+    if source.ndim != 2 or source.shape[1] != 3 or not 1 <= len(source) <= 256:
+        return sampled_palette
+    sampled = np.asarray(
+        (sampled_palette.getpalette() or [])[:768], dtype=np.uint8
+    )
+    if sampled.size < 768:
+        sampled = np.pad(sampled, (0, 768 - sampled.size))
+    sampled = sampled.reshape(256, 3)
+    combined = [tuple(int(v) for v in row) for row in source]
+    used = set(combined)
+    for row in sampled:
+        if len(combined) >= 256:
+            break
+        color = tuple(int(v) for v in row)
+        if color not in used:
+            combined.append(color)
+            used.add(color)
+    palette_image = Image.new("P", (1, 1))
+    flat = [component for color in combined for component in color]
+    flat.extend([0] * (768 - len(flat)))
+    palette_image.putpalette(flat)
+    return palette_image
+
+
 def get_gallery_directory():
     return os.path.join(get_fractal_workspace_dir(), "Gallery")
 
@@ -5704,6 +5768,9 @@ def encode_random_gif(
             method=Image.Quantize.MEDIANCUT,
             dither=Image.Dither.NONE,
         )
+        shared_palette = merge_gif_palette_preserving_source(
+            palette if depth <= 8 else None, shared_palette
+        )
         frames = []
         if screen_effect in CRT_SCREEN_EFFECTS:
             export_batch_size = 8
@@ -5855,6 +5922,7 @@ def encode_fractal_zoom_animation_gif(
     )
     total_frames = duration_seconds * fps
     total_duration_ms = duration_seconds * 1000
+    indexed_palette_holder = {"palette": None}
 
     def render_frame(frame_index, render_width, render_height, render_pixel_size):
         if cancel_control is not None:
@@ -5872,6 +5940,8 @@ def encode_fractal_zoom_animation_gif(
             opencl_renderer=renderer,
             view_state=frame_state,
         )
+        if indexed_palette_holder["palette"] is None:
+            indexed_palette_holder["palette"] = indexed_palette_from_image(image, depth)
         if cancel_control is not None:
             cancel_control.check()
         frame = pixelate_image(
@@ -5924,6 +5994,9 @@ def encode_fractal_zoom_animation_gif(
             colors=256,
             method=Image.Quantize.MEDIANCUT,
             dither=Image.Dither.NONE,
+        )
+        shared_palette = merge_gif_palette_preserving_source(
+            indexed_palette_holder["palette"], shared_palette
         )
         del palette_samples
 
@@ -7843,6 +7916,15 @@ class RandomPixelGenerator:
         else:
             rate_description = f"fixed target {bitrate_kbps // 1000} Mbit/s"
         selected_generator, selected_seed = self._selected_random_settings()
+        export_palette = None
+        if source_type == "random" and export_depth is not None and export_depth <= 8:
+            export_palette = indexed_palette_from_image(
+                getattr(self, "base_image", None), export_depth
+            )
+            if export_palette is None:
+                export_palette = palette_for_depth(
+                    getattr(self, "low_bit_palettes", {}), export_depth
+                )
         self.status_var.set(
             f"Exporting {source_description} as {video_codec}: {width} × {height}, "
             f"{duration_seconds} seconds, {fps} fps, {rate_description}, "
@@ -7858,7 +7940,7 @@ class RandomPixelGenerator:
                 duration_seconds, fps, bitrate_kbps, rotation_degrees,
                 rotation_direction, export_depth, export_pixel_size,
                 export_bilinear, self.rendering_mode_var.get(), video_codec,
-                video_cancel_control, self.applied_screen_effect, None,
+                video_cancel_control, self.applied_screen_effect, export_palette,
                 selected_generator, selected_seed, getattr(self, "applied_screen_shape", "Default"),
             ),
             daemon=True,
@@ -7923,6 +8005,15 @@ class RandomPixelGenerator:
         self.progress.configure(maximum=total_frames, value=0)
         self.progress.pack(fill="x", padx=12, pady=(0, 5))
         selected_generator, selected_seed = self._selected_random_settings()
+        export_palette = None
+        if depth <= 8 and getattr(self, "current_depth", depth) == depth:
+            export_palette = indexed_palette_from_image(
+                getattr(self, "base_image", None), depth
+            )
+        if export_palette is None and depth <= 4:
+            export_palette = palette_for_depth(
+                getattr(self, "low_bit_palettes", {}), depth
+            )
         self.status_var.set(
             f"Exporting GIF: {gif_width} × {gif_height}, "
             f"{duration_seconds} seconds, {gif_fps} FPS ({total_frames} frames), "
@@ -7936,7 +8027,7 @@ class RandomPixelGenerator:
             target=self._gif_worker,
             args=(
                 output_path, depth, pixel_size, bilinear,
-                duration_seconds, gif_resolution, palette_for_depth(self.low_bit_palettes, depth),
+                duration_seconds, gif_resolution, export_palette,
                 screen_effect, selected_generator, selected_seed,
                 rotation_degrees, rotation_direction, gif_fps,
                 getattr(self, "applied_screen_shape", "Default"),
@@ -7964,7 +8055,7 @@ class RandomPixelGenerator:
                 bilinear=bilinear,
                 progress_callback=report_progress,
                 resolution=gif_resolution,
-                custom_palette=custom_palette if depth <= 4 else None,
+                custom_palette=custom_palette if depth <= 8 else None,
                 screen_effect=screen_effect,
                 random_generator=random_generator,
                 random_seed=random_seed,
@@ -8071,7 +8162,7 @@ class RandomPixelGenerator:
                     compute_backend=rendering_mode,
                     video_codec=video_codec,
                     cancel_control=cancel_control,
-                    custom_palette=custom_palette if export_depth <= 4 else None,
+                    custom_palette=custom_palette if export_depth <= 8 else None,
                     screen_effect=screen_effect,
                     random_generator=random_generator,
                     random_seed=random_seed,
