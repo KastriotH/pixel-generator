@@ -484,6 +484,8 @@ OPENCL_BENCH_REPEATS = 3
 OPENCL_GPU_CHUNK_ROWS = 256
 _OPENCL_RENDERER_CACHE = {}
 _OPENCL_RENDERER_LOCK = threading.Lock()
+_CURSOR_ROTATION_LAST_BACKEND = "Not used"
+_CURSOR_ROTATION_LAST_ERROR = None
 _RENDER_BACKEND_TUNING_LOCK = threading.Lock()
 
 # Automatic Numba thread tuning. Calibration is done once per CPU/Numba
@@ -1733,6 +1735,64 @@ __kernel void pg_apply_crt_effects(
 """
 
 
+OPENCL_CURSOR_ROTATION_KERNEL_SOURCE = r"""
+__kernel void pg_cursor_rotate_rgb_reflect(
+    __global const uchar *input_pixels,
+    __global uchar *output_pixels,
+    const int width,
+    const int height,
+    const float inverse_00,
+    const float inverse_01,
+    const float inverse_02,
+    const float inverse_10,
+    const float inverse_11,
+    const float inverse_12,
+    __global const uchar *shape_alpha,
+    const int apply_shape_mask)
+{
+    const int x = (int)get_global_id(0);
+    const int y = (int)get_global_id(1);
+    if (x >= width || y >= height) return;
+
+    // Transform pixel centers, matching the CPU affine implementation.
+    const float output_x = (float)x + 0.5f;
+    const float output_y = (float)y + 0.5f;
+    const float source_x_edge = inverse_00 * output_x
+        + inverse_01 * output_y + inverse_02;
+    const float source_y_edge = inverse_10 * output_x
+        + inverse_11 * output_y + inverse_12;
+
+    // Mirror-repeat source coordinates so rotation never reveals empty corners.
+    const int period_x = max(1, width * 2);
+    const int period_y = max(1, height * 2);
+    int source_x = (int)floor(source_x_edge) % period_x;
+    int source_y = (int)floor(source_y_edge) % period_y;
+    if (source_x < 0) source_x += period_x;
+    if (source_y < 0) source_y += period_y;
+    if (source_x >= width) source_x = period_x - 1 - source_x;
+    if (source_y >= height) source_y = period_y - 1 - source_y;
+
+    const int input_index = (source_y * width + source_x) * 3;
+    const int output_index = (y * width + x) * 3;
+    int red = (int)input_pixels[input_index];
+    int green = (int)input_pixels[input_index + 1];
+    int blue = (int)input_pixels[input_index + 2];
+
+    // Apply the screen aperture after rotating the image, keeping the mask fixed.
+    if (apply_shape_mask != 0) {
+        const int alpha = (int)shape_alpha[y * width + x];
+        red = (red * alpha + 127) / 255;
+        green = (green * alpha + 127) / 255;
+        blue = (blue * alpha + 127) / 255;
+    }
+
+    output_pixels[output_index] = (uchar)red;
+    output_pixels[output_index + 1] = (uchar)green;
+    output_pixels[output_index + 2] = (uchar)blue;
+}
+"""
+
+
 class OpenCLFractalRenderer:
     """OpenCL escape-time renderer; one work-item computes one image pixel."""
 
@@ -1746,6 +1806,15 @@ class OpenCLFractalRenderer:
         self.device = device
         self._crt_lock = threading.Lock()
         self._crt_program = None
+        self._cursor_rotation_lock = threading.Lock()
+        self._cursor_rotation_program = None
+        self._cursor_rotation_input_buffer = None
+        self._cursor_rotation_output_buffer = None
+        self._cursor_rotation_buffer_capacity = 0
+        self._cursor_rotation_source_key = None
+        self._cursor_rotation_shape_key = None
+        self._cursor_rotation_shape_buffer = None
+        self._cursor_rotation_empty_shape_buffer = None
         try:
             self.context = cl.Context(devices=[device])
             self.queue = cl.CommandQueue(self.context, device=device)
@@ -1760,6 +1829,114 @@ class OpenCLFractalRenderer:
                 "Update the GPU driver and verify that its OpenCL runtime is installed. "
                 f"OpenCL details: {type(exc).__name__}: {exc}"
             ) from exc
+
+    def _ensure_cursor_rotation_kernel(self):
+        """Compile the interactive image-rotation kernel once per OpenCL device."""
+        if self._cursor_rotation_program is not None:
+            return
+        try:
+            self._cursor_rotation_program = cl.Program(
+                self.context, OPENCL_CURSOR_ROTATION_KERNEL_SOURCE
+            ).build(options=["-cl-std=CL1.2"])
+            self.cursor_rotation_kernel = cl.Kernel(
+                self._cursor_rotation_program, "pg_cursor_rotate_rgb_reflect"
+            )
+            self._cursor_rotation_empty_shape_buffer = cl.Buffer(
+                self.context, cl.mem_flags.READ_ONLY, size=1
+            )
+        except Exception as exc:
+            self._cursor_rotation_program = None
+            raise RuntimeError(
+                f"Could not compile interactive rotation kernel on "
+                f"{opencl_device_label(self.device)}: {type(exc).__name__}: {exc}"
+            ) from exc
+
+    def apply_cursor_rotation(self, rgb_frame, inverse_transform, screen_shape="Default", cache_key=None):
+        """Rotate one RGB image on the GPU and apply its fixed screen mask in the same pass.
+
+        ``cache_key`` lets an active mouse drag upload the unchanged source image only
+        once; subsequent angle changes reuse its device buffer and skip repeated host
+        image conversion. Only the transformed preview is copied back to the CPU.
+        """
+        if isinstance(rgb_frame, Image.Image):
+            width, height = rgb_frame.size
+            frame_source = rgb_frame
+        else:
+            frame_source = np.asarray(rgb_frame, dtype=np.uint8)
+            if frame_source.ndim != 3 or frame_source.shape[2] != 3:
+                raise ValueError("Cursor rotation input must have shape (height, width, 3).")
+            height, width, _channels = frame_source.shape
+        if width < 1 or height < 1:
+            raise ValueError("Cursor rotation input dimensions must be positive.")
+        selected_shape = normalize_screen_shape(screen_shape)
+        matrix = np.asarray(inverse_transform, dtype=np.float32)
+        if matrix.shape != (3, 3):
+            raise ValueError("Cursor rotation inverse transform must be a 3×3 matrix.")
+        self._ensure_cursor_rotation_kernel()
+        flags = cl.mem_flags
+
+        with self._cursor_rotation_lock:
+            need_upload = cache_key is None or cache_key != self._cursor_rotation_source_key
+            if (self._cursor_rotation_input_buffer is None
+                    or self._cursor_rotation_buffer_capacity < width * height * 3):
+                required_bytes = int(width * height * 3)
+                self._cursor_rotation_input_buffer = cl.Buffer(
+                    self.context, flags.READ_ONLY, size=required_bytes
+                )
+                self._cursor_rotation_output_buffer = cl.Buffer(
+                    self.context, flags.WRITE_ONLY, size=required_bytes
+                )
+                self._cursor_rotation_buffer_capacity = required_bytes
+                self._cursor_rotation_source_key = None
+                need_upload = True
+
+            if need_upload:
+                if isinstance(frame_source, Image.Image):
+                    frame = np.ascontiguousarray(np.asarray(frame_source, dtype=np.uint8))
+                else:
+                    frame = np.ascontiguousarray(frame_source, dtype=np.uint8)
+                if frame.shape != (height, width, 3):
+                    raise ValueError("Cursor rotation input must be an RGB image.")
+                cl.enqueue_copy(
+                    self.queue, self._cursor_rotation_input_buffer, frame,
+                    is_blocking=False,
+                )
+                self._cursor_rotation_source_key = cache_key
+
+            apply_mask = selected_shape != "Default"
+            if apply_mask:
+                shape_key = (width, height, selected_shape)
+                if shape_key != self._cursor_rotation_shape_key:
+                    alpha = np.ascontiguousarray(
+                        _screen_shape_alpha_mask(width, height, selected_shape),
+                        dtype=np.uint8,
+                    )
+                    self._cursor_rotation_shape_buffer = cl.Buffer(
+                        self.context,
+                        flags.READ_ONLY | flags.COPY_HOST_PTR,
+                        hostbuf=alpha,
+                    )
+                    self._cursor_rotation_shape_key = shape_key
+                shape_buffer = self._cursor_rotation_shape_buffer
+            else:
+                shape_buffer = self._cursor_rotation_empty_shape_buffer
+
+            self.cursor_rotation_kernel(
+                self.queue, (width, height), None,
+                self._cursor_rotation_input_buffer,
+                self._cursor_rotation_output_buffer,
+                np.int32(width), np.int32(height),
+                np.float32(matrix[0, 0]), np.float32(matrix[0, 1]),
+                np.float32(matrix[0, 2]), np.float32(matrix[1, 0]),
+                np.float32(matrix[1, 1]), np.float32(matrix[1, 2]),
+                shape_buffer, np.int32(1 if apply_mask else 0),
+            )
+            output = np.empty((height, width, 3), dtype=np.uint8)
+            cl.enqueue_copy(
+                self.queue, output, self._cursor_rotation_output_buffer,
+                is_blocking=True,
+            )
+        return Image.fromarray(output, mode="RGB")
 
     def _ensure_video_kernels(self):
         """Build the lightweight video kernels lazily on the selected OpenCL device."""
@@ -3958,6 +4135,128 @@ def apply_screen_shape(image, screen_shape="Default", rotation_safe=False):
         np.asarray(rgb, dtype=np.uint8), selected, rotation_safe=rotation_safe
     )
     return Image.fromarray(result, mode="RGB")
+
+
+@njit(parallel=True, nogil=True, fastmath=True, cache=False)
+def _affine_transform_rgb_reflect(source, inverse):
+    """Sample an inverse affine transform with mirrored edge extension.
+
+    Mirroring the source beyond its edges ensures every output pixel is filled
+    after cursor-centered rotation, without introducing black/empty corners.
+    """
+    height, width, channels = source.shape
+    output = np.empty_like(source)
+    period_x = max(1, width * 2)
+    period_y = max(1, height * 2)
+
+    for y in prange(height):
+        output_y = y + 0.5
+        for x in range(width):
+            output_x = x + 0.5
+            source_x_edge = (
+                inverse[0, 0] * output_x
+                + inverse[0, 1] * output_y
+                + inverse[0, 2]
+            )
+            source_y_edge = (
+                inverse[1, 0] * output_x
+                + inverse[1, 1] * output_y
+                + inverse[1, 2]
+            )
+
+            source_x = int(math.floor(source_x_edge)) % period_x
+            source_y = int(math.floor(source_y_edge)) % period_y
+            if source_x >= width:
+                source_x = period_x - 1 - source_x
+            if source_y >= height:
+                source_y = period_y - 1 - source_y
+
+            for channel in range(channels):
+                output[y, x, channel] = source[source_y, source_x, channel]
+
+    return output
+
+
+def _cursor_rotation_inverse_matrix(image_size, operations):
+    """Compose cursor-pivot rotations and return their output-to-source matrix."""
+    width, height = image_size
+    forward = np.eye(3, dtype=np.float64)
+    for operation in operations:
+        try:
+            angle_degrees, pivot_x_ratio, pivot_y_ratio = operation
+            angle_degrees = float(angle_degrees)
+            pivot_x_ratio = min(1.0, max(0.0, float(pivot_x_ratio)))
+            pivot_y_ratio = min(1.0, max(0.0, float(pivot_y_ratio)))
+        except (TypeError, ValueError):
+            raise ValueError("Cursor rotation operations must contain angle and normalized pivot coordinates.")
+        if not math.isfinite(angle_degrees):
+            raise ValueError("Cursor rotation angle must be finite.")
+        if abs(angle_degrees) < 1e-12:
+            continue
+
+        # Image coordinates have positive Y downward, so a positive angle is
+        # visually clockwise. This matches the rightward-drag behavior.
+        radians = math.radians(angle_degrees)
+        cosine = math.cos(radians)
+        sine = math.sin(radians)
+        pivot_x = pivot_x_ratio * max(0, width - 1) + 0.5
+        pivot_y = pivot_y_ratio * max(0, height - 1) + 0.5
+        around_pivot = np.array(
+            [
+                [cosine, -sine, pivot_x - cosine * pivot_x + sine * pivot_y],
+                [sine, cosine, pivot_y - sine * pivot_x - cosine * pivot_y],
+                [0.0, 0.0, 1.0],
+            ],
+            dtype=np.float64,
+        )
+        forward = around_pivot @ forward
+    if np.allclose(forward, np.eye(3, dtype=np.float64), atol=1e-12):
+        return None
+    return np.ascontiguousarray(np.linalg.inv(forward), dtype=np.float64)
+
+
+def apply_cursor_rotation_operations(image, operations, screen_shape="Default", gpu_cache_key=None):
+    """Rotate image content around cursor pivots, preferring OpenCL GPU processing.
+
+    The screen-shape mask is applied after image rotation and remains stationary.
+    If OpenCL is unavailable or its kernel fails, the Numba CPU implementation is
+    used as a fallback. An active drag can pass ``gpu_cache_key`` to keep the
+    unmodified source image resident in GPU memory between mouse-motion events.
+    """
+    global _CURSOR_ROTATION_LAST_BACKEND, _CURSOR_ROTATION_LAST_ERROR
+    source = image if isinstance(image, Image.Image) and image.mode == "RGB" else image.convert("RGB")
+    if not operations:
+        _CURSOR_ROTATION_LAST_BACKEND = "Not used"
+        _CURSOR_ROTATION_LAST_ERROR = None
+        return source.copy()
+
+    width, height = source.size
+    if width < 1 or height < 1:
+        return source
+    inverse = _cursor_rotation_inverse_matrix(source.size, operations)
+    if inverse is None:
+        _CURSOR_ROTATION_LAST_BACKEND = "No rotation"
+        _CURSOR_ROTATION_LAST_ERROR = None
+        return apply_screen_shape(source, screen_shape)
+
+    try:
+        renderer = get_opencl_renderer()
+        transformed = renderer.apply_cursor_rotation(
+            source, inverse, screen_shape=screen_shape,
+            cache_key=gpu_cache_key,
+        )
+        _CURSOR_ROTATION_LAST_BACKEND = "OpenCL GPU"
+        _CURSOR_ROTATION_LAST_ERROR = None
+        return transformed
+    except Exception as exc:
+        _CURSOR_ROTATION_LAST_ERROR = f"{type(exc).__name__}: {exc}"
+
+    source_pixels = np.ascontiguousarray(np.asarray(source, dtype=np.uint8))
+    transformed = _affine_transform_rgb_reflect(source_pixels, inverse)
+    result = Image.fromarray(transformed, mode="RGB")
+    result = apply_screen_shape(result, screen_shape)
+    _CURSOR_ROTATION_LAST_BACKEND = "CPU fallback"
+    return result
 
 
 def _apply_screen_effect_cpu(image, effect="None"): 
@@ -6585,17 +6884,23 @@ class RandomPixelGenerator:
         self.canvas.bind("<ButtonPress-1>", self._on_fractal_pan_start)
         self.canvas.bind("<B1-Motion>", self._on_fractal_pan_motion)
         self.canvas.bind("<ButtonRelease-1>", self._on_fractal_pan_end)
+        self.canvas.bind("<ButtonPress-3>", self._on_cursor_rotation_start)
+        self.canvas.bind("<B3-Motion>", self._on_cursor_rotation_motion)
+        self.canvas.bind("<ButtonRelease-3>", self._on_cursor_rotation_end)
         self.canvas.bind("<MouseWheel>", self._on_fractal_mousewheel)
         self.canvas.bind("<Button-4>", self._on_fractal_mousewheel_linux)
         self.canvas.bind("<Button-5>", self._on_fractal_mousewheel_linux)
         self.preview_bounds = None
         self._pan_drag = None
+        self._cursor_rotation_operations = []
+        self._cursor_rotation_drag = None
         self.pixel_interaction_hint = ttk.Label(
             root,
             text=(
-                "Mouse wheel over the image: zoom pixel blocks in/out by changing "
-                "pixel doubling.  Left-drag: move the image; newly exposed areas "
-                "are filled with fresh random pixels."
+                "Mouse wheel: change pixel doubling.  Left-drag: pan the image; "
+                "newly exposed areas get fresh random pixels.  Right-drag left/right: "
+                "rotate the image around the cursor in 10° steps per 10 pixels; "
+                "the screen mask stays fixed."
             ),
             anchor="center",
             justify="center",
@@ -7163,6 +7468,109 @@ class RandomPixelGenerator:
         )
         self._commit_fractal_view(view_state)
 
+    def _on_cursor_rotation_start(self, event):
+        """Begin right-button rotation around the cursor's position on the image."""
+        image_type = getattr(self, "current_image_type", "random")
+        has_image = getattr(self, "base_image", None) is not None
+        if image_type not in ("random", "fractal") or not has_image:
+            return "break"
+        if (
+            getattr(self, "is_generating", False)
+            or getattr(self, "is_exporting_video", False)
+            or getattr(self, "is_exporting_gif", False)
+            or getattr(self, "is_batch_generating", False)
+            or getattr(self, "is_exporting_animation", False)
+        ):
+            return "break"
+        ratios = self._preview_coordinates(event.x, event.y)
+        if ratios is None:
+            return "break"
+        try:
+            rotation_source = apply_screen_effect(
+                pixelate_image(
+                    self.base_image,
+                    int(self.pixel_size_var.get()),
+                    bilinear=bool(self.bilinear_var.get()),
+                ),
+                self.applied_screen_effect,
+            )
+        except Exception:
+            rotation_source = None
+        self._cursor_rotation_drag = {
+            "start_x": int(event.x),
+            "pivot_x": float(ratios[0]),
+            "pivot_y": float(ratios[1]),
+            "base_operations": tuple(getattr(self, "_cursor_rotation_operations", ())),
+            "angle": 0,
+            "rotation_source": rotation_source,
+            "gpu_source_cache_key": object(),
+        }
+        try:
+            self.canvas.configure(cursor="crosshair")
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _on_cursor_rotation_motion(self, event):
+        """Rotate 10 degrees for every 10 horizontal cursor pixels."""
+        drag = getattr(self, "_cursor_rotation_drag", None)
+        if drag is None:
+            return "break"
+        horizontal_pixels = int(event.x) - drag["start_x"]
+        # int() truncates toward zero, giving symmetric left/right behavior.
+        angle = int(horizontal_pixels / 10) * 10
+        if angle != drag["angle"]:
+            drag["angle"] = angle
+            self._refresh_image_preview()
+            if angle:
+                direction = "clockwise" if angle > 0 else "counterclockwise"
+                backend = _CURSOR_ROTATION_LAST_BACKEND
+                backend_note = f" via {backend}" if backend != "Not used" else ""
+                self.status_var.set(
+                    f"Cursor rotation: {abs(angle)}° {direction}{backend_note}. "
+                    "The screen mask remains fixed."
+                )
+        return "break"
+
+    def _on_cursor_rotation_end(self, event):
+        """Commit the right-drag rotation without moving the screen-shape mask."""
+        drag = getattr(self, "_cursor_rotation_drag", None)
+        if drag is None:
+            return "break"
+        # Include the final release coordinate even if Tk did not deliver a
+        # motion event for the last few pixels.
+        self._on_cursor_rotation_motion(event)
+        drag = self._cursor_rotation_drag
+        self._cursor_rotation_drag = None
+        try:
+            self.canvas.configure(cursor="")
+        except tk.TclError:
+            pass
+        if drag and drag["angle"]:
+            self._cursor_rotation_operations = list(drag["base_operations"])
+            self._cursor_rotation_operations.append(
+                (drag["angle"], drag["pivot_x"], drag["pivot_y"])
+            )
+            self._refresh_image_preview()
+            backend = _CURSOR_ROTATION_LAST_BACKEND
+            backend_note = f" using {backend}" if backend not in ("Not used", "No rotation") else ""
+            self.status_var.set(
+                f"Image rotated {abs(drag['angle'])}° "
+                f"{'clockwise' if drag['angle'] > 0 else 'counterclockwise'} "
+                f"around the cursor{backend_note}. Screen shape was not rotated."
+            )
+        elif drag:
+            self._refresh_image_preview()
+        return "break"
+
+    def _active_cursor_rotation_operations(self):
+        operations = list(getattr(self, "_cursor_rotation_operations", ()))
+        drag = getattr(self, "_cursor_rotation_drag", None)
+        if drag and drag.get("angle"):
+            operations = list(drag.get("base_operations", operations))
+            operations.append((drag["angle"], drag["pivot_x"], drag["pivot_y"]))
+        return operations
+
     def _zoom_fractal_at(self, x, y, zoom_factor):
         if (
             self.current_image_type != "fractal"
@@ -7341,13 +7749,30 @@ class RandomPixelGenerator:
     def _refresh_image_preview(self):
         if self.base_image is not None and not self.is_generating:
             try:
-                pixelated = pixelate_image(
-                    self.base_image,
-                    int(self.pixel_size_var.get()),
-                    bilinear=bool(self.bilinear_var.get()),
-                )
-                effected = apply_screen_effect(pixelated, self.applied_screen_effect)
-                self.image = apply_screen_shape(effected, getattr(self, "applied_screen_shape", "Default"))
+                drag = getattr(self, "_cursor_rotation_drag", None)
+                if drag is not None and drag.get("rotation_source") is not None:
+                    # Pixelation/effect processing is unchanged while the user
+                    # drags. Reusing this source avoids repeating CPU work and
+                    # permits a single source upload to the GPU per drag.
+                    effected = drag["rotation_source"]
+                else:
+                    pixelated = pixelate_image(
+                        self.base_image,
+                        int(self.pixel_size_var.get()),
+                        bilinear=bool(self.bilinear_var.get()),
+                    )
+                    effected = apply_screen_effect(pixelated, self.applied_screen_effect)
+
+                operations = self._active_cursor_rotation_operations()
+                screen_shape = getattr(self, "applied_screen_shape", "Default")
+                if operations:
+                    rotated = apply_cursor_rotation_operations(
+                        effected, operations, screen_shape=screen_shape,
+                        gpu_cache_key=(drag.get("gpu_source_cache_key") if drag else None),
+                    )
+                    self.image = rotated
+                else:
+                    self.image = apply_screen_shape(effected, screen_shape)
                 self.show_preview()
                 self._update_image_status()
                 self.save_button.configure(state="normal")
@@ -7380,7 +7805,7 @@ class RandomPixelGenerator:
         if self.current_image_type == "fractal":
             palette_name = (self.current_fractal_view_state or {}).get("palette_name", "Random")
             label += f" | Palette: {palette_name}"
-            label += " | Drag to pan · Mouse wheel to zoom"
+            label += " | Left-drag to pan · Mouse wheel to zoom · Right-drag to rotate around cursor (10°/10 px)"
             if self.current_render_backend == "GPU" and self.current_render_device:
                 label += f" | GPU: {self.current_render_device} (OpenCL)"
             elif self.current_render_backend == "CPU" and self.current_numba_threads:
@@ -7743,6 +8168,14 @@ class RandomPixelGenerator:
                 _, self.base_image, width, height, depth, color_count,
                 image_type, fractal_type, render_info, fractal_view_state, new_fractal_generation,
             ) = result
+            # A fractal pan/zoom/undo/redo re-renders the same logical image
+            # from a new viewport. Keep its manual cursor-centered rotation
+            # operations so the rotated presentation survives navigation.
+            # A newly generated fractal or a newly generated random image is
+            # a different source image, so those operations must be cleared.
+            if image_type != "fractal" or new_fractal_generation:
+                self._cursor_rotation_operations = []
+            self._cursor_rotation_drag = None
             self.current_depth = depth
             self.current_color_count = color_count
             self.current_image_type = image_type

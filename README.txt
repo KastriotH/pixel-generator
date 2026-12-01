@@ -362,10 +362,24 @@ In Render Pixel mode, left-click and drag the displayed image to pan it. The
 image moves with the pointer; when released, newly exposed areas are filled
 with fresh random pixels using the current color depth and palette. Dragging
 moves by whole pixel-doubling blocks so the pixel grid remains aligned. A
-short on-screen hint at the bottom of the preview describes both wheel and
-drag controls. Fractal mode retains its separate viewport-based pan behavior.
+short on-screen hint at the bottom of the preview describes the wheel,
+left-drag and right-drag controls. Fractal mode retains its separate
+viewport-based left-drag pan and mouse-wheel zoom behavior.
 
-Regression coverage: test_pixel_size_mousewheel.py and test_random_image_pan.py
+CURSOR-CENTERED IMAGE ROTATION
+------------------------------
+Hold the right mouse button over the generated image and move the pointer
+horizontally. Every 10 horizontal screen pixels applies a 10-degree image
+rotation: moving right rotates clockwise and moving left rotates
+counterclockwise. The pivot is fixed at the cursor position where the drag
+started. The image is transformed from its original source to avoid repeated
+resampling. The selected screen-shape mask is applied after the transform and
+therefore remains stationary. This manual canvas transform is included in the
+current preview and PNG save; animated GIF/MP4 exports continue to use their
+separate animation rotation controls.
+
+Regression coverage: test_pixel_size_mousewheel.py, test_random_image_pan.py
+and test_cursor_image_rotation.py
 
 Palette Apply behavior fix (2026-11-28): Applying/saving a low-bit palette while in Fractal Generator now refreshes the active fractal view and stays in Fractal Generator. In Random Pixel Generator mode, it still refreshes the random image.
 

@@ -152,6 +152,9 @@ Every accepted PNG, GIF, and MP4 export receives the next number in one shared s
 ### Random Pixel mouse controls (2026-11-30)
 In Render Pixel mode, the mouse wheel changes pixel doubling (wheel up increases block size, wheel down decreases it). Left-click and drag pans the image; newly exposed areas are filled with fresh random pixels using the current palette or color depth. Panning follows whole pixel-doubling blocks. A compact hint for these controls appears at the bottom of the Pixel Generator preview and is hidden in Fractal mode.
 
+### Cursor-centered image rotation (2026-12-01)
+Hold the right mouse button over a generated image and move horizontally. Each 10 screen pixels applies a 10-degree rotation around the cursor position captured when the drag started: right rotates clockwise, left rotates counterclockwise. The transform is recalculated from the original image to avoid repeated resampling. The image rotates first and the selected screen-shape mask is applied afterward, so the mask remains fixed. This manual transform appears in the preview and PNG save; GIF/MP4 animation exports retain their separate rotation controls. Regression coverage: `test_cursor_image_rotation.py`.
+
 
 ### GIF rotation fix (2026-11-30)
 - The main Random Pixel animated GIF export now honors the main Image Rotation angle and Clockwise/Counterclockwise direction controls.
