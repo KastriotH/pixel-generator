@@ -1,299 +1,211 @@
-# Pixel Generator V1.7
-### Creative Procedural Graphics Application
-
-**Generate. Explore. Experiment. Create.**
-
-Pixel Generator is a Windows desktop application for procedural graphics creation, random pixel artwork, mathematical fractals, geometric screen masks, retro scanline effects, and animation.
-
-Originally developed as an experimental random graphics generator, the application has evolved into a comprehensive creative graphics playground combining CPU and GPU acceleration, interactive image manipulation, customizable visual effects, and multimedia export.
-
-Whether you're interested in mathematical fractals, abstract digital art, retro graphics, or procedural image generation, Pixel Generator offers a wide range of creative possibilities.
-
----
 
-## ✨ Features
+Startup fix (2026-11-28): Removed unsupported `bootstyle` options from standard `ttk.Button` widgets in the visual-hierarchy layout and replaced them with compatible ttk style names (`primary.TButton`, `success.TButton`, `secondary.TButton`, and `info.TButton`). This fixes the `unknown option "-bootstyle"` startup exception.
 
-### 🎨 Random Pixel Generator
+### Control placement refinement (2026-11-28)
+- Main settings now read from left to right as Resolution, Color depth, then Pixel doubling.
+- Save PNG, Export Video, Export GIF, Fractal Type, Reset View, and Renderer are arranged immediately to the right of Generate Random Fractal in the main action row.
+- Screen Effects and Randomness remain grouped below the action row; generation and export behavior is unchanged.
 
-Generate unique abstract pixel artwork using the PCG64DXSM random number generator.
+### Grayscale mode (2026-12-02)
 
-- Random pixel image generation.
-- Pixel doubling from 1×1 to 32×32.
-- Six color depths: 1, 2, 4, 8, 16 and 24 bits.
-- Custom low-bit color palettes.
-- Multiple resolution presets and aspect ratios.
-- Mouse-wheel pixel-size adjustment.
-- Interactive image panning.
-- Newly exposed areas automatically filled with freshly generated random pixels.
-- Mouse-controlled image rotation around the cursor.
-- Image rotation up to 720 degrees.
-
-### 🌀 Fractal Generator
-
-Explore seven different mathematical fractal families:
-
-1. Mandelbrot
-2. Julia Set
-3. Burning Ship
-4. Tricorn (Mandelbar)
-5. Multibrot (Power 3)
-6. Celtic Mandelbrot
-7. Phoenix
-
-Additional features:
-
-- Random fractal generation.
-- 30 visual themes.
-- Custom color palettes.
-- Interactive zooming and navigation.
-- Mouse-wheel zoom.
-- Click-and-drag panning.
-- Fractal Gallery and Bookmarks.
-- Undo and Redo navigation.
-- Adjustable resolution and color depth.
-- Interactive cursor-centered image rotation.
-
-### 🎬 Fractal Animation Studio
-
-Create animated fractal journeys with customizable animation parameters.
-
-- Animated fractal zooming.
-- Zero Zoom option for animations without zooming.
-- Adjustable X/Y animation targets.
-- Image rotation up to 720 degrees.
-- Clockwise and counterclockwise rotation.
-- Custom animation duration.
-- Multiple video frame rates.
-- Animated GIF export.
-- Geometric screen masks.
-- Screen effects and True Scanlines.
-
-### ⚡ CPU and GPU Acceleration
-
-Pixel Generator combines optimized CPU processing with OpenCL GPU acceleration.
-
-**CPU Rendering**
-- Numba-accelerated calculations.
-- Automatic multithreaded CPU optimization.
-- Parallel processing.
-- CPU fallback for supported GPU operations.
-
-**GPU Rendering**
-- OpenCL GPU acceleration.
-- Dedicated OpenCL rendering kernels.
-- GPU-accelerated fractal calculations.
-- GPU-accelerated image rotation.
-- OpenCL screen-mask processing.
-- GPU-accelerated scanline effects.
-- GPU-accelerated interactive cursor rotation.
-
-**Automatic Rendering**
-- Automatic CPU/GPU renderer selection.
-- Hardware-aware rendering configuration.
-- CPU fallback when compatible OpenCL acceleration is unavailable.
-
-### 🖱️ Interactive Cursor-Centered Rotation
-
-Rotate generated images directly using the right mouse button.
-
-- Hold the right mouse button over the image.
-- Move the mouse horizontally to rotate.
-- Every 10 horizontal pixels correspond to 10 degrees.
-- Move right for clockwise rotation.
-- Move left for counterclockwise rotation.
-- Rotation uses the initial cursor position as its pivot.
-- The entire canvas remains filled during rotation through mirrored edge extension.
-- Original screen masks remain stationary during this interactive rotation.
-
-The interactive rotation uses OpenCL GPU acceleration when available, with CPU fallback.
-
-### 🔷 Geometric Screen Shapes
-
-Apply geometric masks to generated images and fractals.
-
-Available shapes:
-
-- Default
-- Circle
-- Ellipse
-- Star
-- Kite
-- Triangle
-- Square
-- Hexagon
-- Pentagon
-- Octagon
-- Rhombus
-- Trapezium
-- Rectangle
-- Parallelogram
-- Semi-circle
-- Heart
-- Crescent
-
-Features:
-
-- Antialiased boundaries.
-- Natural shape proportions.
-- Black background outside the selected shape.
-- Cached screen masks.
-- Support for Random Pixel and Fractal Generator.
-- Support for image and animation exports.
-- Screen masks can rotate together with images in animation exports.
-
-### 📺 Screen Effects and True Scanlines
-
-Experiment with visual processing effects.
-
-**Standard image effects**
-- Blur
-- Sharpen
-- Posterize
-- Grayscale
-- Sepia
-- Invert
-- Edge Detection
-- Emboss
-- High Contrast
-- Vignette
-- Additional image-processing effects
-
-**True Scanline modes**
-
-Four specialized scanline patterns are available:
-
-| Effect | Pattern |
-|---|---|
-| True Scanlines | 1 image row + 1 black row |
-| True Scanlines 2x | 2 image rows + 2 black rows |
-| True Scanlines 1+2 | 1 image row + 2 black rows |
-| True Scanlines 2+3 | 2 image rows + 3 black rows |
-
-Scanline processing supports OpenCL GPU acceleration with CPU fallback.
-
-### 🌈 Themes and Customization
-
-- 30 visual themes.
-- Light and dark appearance variants.
-- Customizable color palettes.
-- Multiple color depths.
-- Adjustable image resolutions.
-- Flexible rendering settings.
+The Image Generation & Appearance row includes an independent **Grayscale** switch. When enabled, the final image is converted to neutral Rec. 709 luminance after the selected screen effect, so the result remains grayscale even when a color effect such as Sepia or Vintage is selected. It applies to Random Pixel, Fractal Generator, and Fractal Animation Studio previews and PNG/GIF/MP4 export pipelines. Grayscale retains the selected color-depth level count: 1-bit gives 2 shades, 2-bit gives 4, 4-bit gives 16, 8-bit gives 256, and 16-/24-bit output uses the full 8-bit-per-channel grayscale range. When disabled, the original color output is unchanged.
 
----
+### OpenCL pixel-doubling and grayscale acceleration (2026-12-02)
 
-## 💾 Export Formats
+The live preview now prefers dedicated OpenCL 1.2 image-processing kernels for nearest-neighbour pixel doubling and random horizontal pixel-width expansion. Random 1–4 width choices continue to use the application's PCG64DXSM generator; OpenCL expands those runs and applies pixel doubling on the GPU. The shared final grayscale conversion also prefers OpenCL, including after screen effects, and retains the selected color-depth shade count. If OpenCL is unavailable or a kernel fails, the existing CPU implementation remains the fallback. The preview status line reports the active pixel-processing and grayscale backends. Bilinear filtering continues to use the established Pillow CPU path. Regression coverage: `test_opencl_image_processing.py`.
 
-### PNG
-- High-quality still-image export.
-- Custom resolutions.
-- Selected color depth and palette.
-- Geometric screen masks.
-- Supported screen effects.
+### OpenCL random-video pixel expansion (2026-12-02)
 
-### Animated GIF
-- Selectable GIF resolutions.
-- 25 FPS and 50 FPS.
-- Adjustable animation duration.
-- Progressive image rotation.
-- Geometric screen masks and supported effects.
+Random-video MP4 export now keeps nearest-neighbour pixel doubling and random 1–4 horizontal-width expansion on the OpenCL GPU when the Automatic/GPU renderer is available and bilinear filtering is off. PCG64DXSM still generates the source colour grid on the CPU to preserve the application's selected random generator and reproducibility; OpenCL expands the low-resolution grids into full-size frames in batches. Grayscale and supported GPU effects continue through their GPU post-processing paths, while NVENC remains an independent FFmpeg encoder choice. Bilinear filtering retains its existing CPU/Pillow path. The export completion dialog explicitly distinguishes CPU PCG64DXSM source generation from OpenCL GPU post-processing. Regression coverage: `test_opencl_video_export.py`.
 
-### MP4 Video
-- H.264 / AVC.
-- H.265 / HEVC.
-- NVIDIA NVENC hardware encoding when available.
-- CPU software encoding fallback.
-- 30, 60 and 120 FPS.
-- Adjustable video duration.
-- Progressive image rotation.
-- Geometric masks and supported visual effects.
+### Random horizontal pixel width (2026-12-02)
 
-### Sequential Export Filenames
+The Image Generation & Appearance row includes an optional **Pixel width (1–4)** switch. When off, Random Pixel generation and exports retain the normal uniform-width behavior. When on, each generated horizontal pixel run is assigned a random width of 1, 2, 3, or 4 pixels; pixel height is unchanged. The setting is applied to the preview and to PNG, animated GIF, and MP4 exports. Fractal generation is unaffected.
 
-Exports are automatically numbered to avoid overwriting previous creations.
+### OpenCL cursor rotation performance fix (2026-12-02)
 
-Examples:
+Interactive right-button cursor-centred rotation now has a dedicated OpenCL RGB transform. The already-generated pixel-width/effect image is uploaded once and retained in the GPU input buffer while the cursor is dragged; subsequent mouse movements update only the affine transform parameters and read back the rendered preview. If OpenCL initialization or kernel compilation fails, the existing Numba CPU transform remains the fallback. The screen-shape mask is still applied after image rotation so it remains stationary. The preview status line identifies the active cursor-rotation backend. A cache-hit bug that raised an exception after the first GPU rotation update has been fixed; repeated drag updates now allocate the readback array from the cached image dimensions without rebuilding or re-uploading the source. Regression coverage: `test_opencl_cursor_rotation_cache.py`.
 
-```text
-random pixel-1.png
-random fractal-2.gif
-random pixel-3.mp4
-random fractal-4.mp4
-```
+### Screen effects
 
-The shared export counter persists between application restarts.
+The main window includes a visible **Screen effects** dropdown beside the Renderer and Video codec controls. Ordinary image effects remain available. The only CRT-style choices currently shown are **True Scanlines**, **True Scanlines 2x**, **True Scanlines 1+2**, and **True Scanlines 2+3**. Select an effect and press **Apply Effect** to use it in the preview and supported exports. All four scanline effects use OpenCL when available and fall back to matching CPU processing when it is not.
 
----
+### Screen shape
 
-## 🖥️ Technologies
+The main window includes a **Screen shape** dropdown with **Default**, **Circle**, **Ellipse**, **Star**, **Kite**, **Triangle**, **Square**, **Hexagon**, **Pentagon**, **Octagon**, **Rhombus**, **Trapezium**, **Rectangle**, **Parallelogram**, **Semi-circle**, **Heart**, and **Crescent**. The selected shape updates the preview immediately and is applied to Random Pixel and Fractal Generator output, including PNG saves, Random Pixel GIF/MP4 exports, and Fractal Animation Studio GIF/MP4 exports. Non-default shapes mask the area outside the silhouette to black with antialiased edges; all silhouettes preserve their natural proportions. **Default** keeps the full rectangular image. During rotating MP4 and GIF exports, the selected silhouette rotates synchronously with the image content. For non-circular shapes, rotation-aware masking centers the silhouette's alpha centroid on the rotation pivot and fits the shape inside the frame's inscribed circle, preventing vertical drift and edge clipping at all supported angles.
 
-Pixel Generator uses several technologies for graphics generation, processing, acceleration and multimedia export.
+## Cosmetic layout update (2026-11-28)
+- Moved Screen Effects to the right of Pixel Doubling in the image-settings row.
+- Moved Random Generator to the right of Renderer in the Generate & Export row.
+- Generation, rendering, and export behavior remains unchanged.
 
-| Technology | Purpose |
-|---|---|
-| Python | Main application and graphics logic |
-| NumPy | Numerical calculations and image processing |
-| Numba | CPU acceleration and parallel processing |
-| OpenCL / PyOpenCL | GPU-accelerated rendering and effects |
-| Pillow | Image processing and GIF generation |
-| Tkinter / ttkbootstrap | Desktop graphical interface |
-| FFmpeg | H.264 and H.265 video encoding |
-| PCG64DXSM | Random number generation |
+## Export controls cleanup (2026-11-28)
+- Removed the bitrate explanation text displayed beside the Video Codec selector to reduce visual clutter.
+- Video codec selection and all bitrate/quality behavior are unchanged.
 
----
 
-## 💻 System Requirements
+## Export control repositioning (2026-11-28)
+- Moved Video Codec into the main Generate & Export action row, immediately to the right of Random Generator.
+- Moved Image Rotation and Rotation Direction onto the GIF Resolution row, immediately to its right, in that order.
+- Kept the bitrate explanation text removed; codec and rotation behavior are unchanged.
 
-- Windows 10 or Windows 11.
-- 64-bit processor.
-- Multicore CPU recommended.
-- OpenCL-compatible GPU recommended for hardware acceleration.
-- NVIDIA GPU recommended for NVENC video encoding.
-- Sufficient system memory for high-resolution rendering and video export.
+## CPU video encoding selection fix (2026-11-28)
 
-CPU rendering is available without a compatible OpenCL GPU.
+Selecting **CPU** in the Renderer control now also forces software video encoding
+for MP4 exports. The application selects FFmpeg's `libx264` or `libx265` encoder
+and skips NVENC probing, so the RTX GPU is not used for video encoding in this
+mode. This behavior applies to random-video exports, rotating-image exports,
+and Fractal Animation Studio MP4 exports. **Automatic** mode retains the prior
+behavior of preferring a working NVIDIA NVENC encoder and falling back to the
+CPU software encoder when needed.
 
----
+## Pixel-doubling performance update (2026-11-28)
+- Optimized nearest-neighbour pixel doubling for RGB, RGBA, and grayscale images using Pillow's native affine sampling and integer nearest-neighbour enlargement.
+- The new path preserves the exact previous pixel-block sampling pattern, including odd image dimensions and all supported block sizes from 2×2 through 32×32.
+- Indexed-color images retain their palette-preserving path, and bilinear filtering is unchanged.
+- Preview rendering now resizes directly from the processed image instead of cloning the full-resolution image before creating a small on-screen preview.
+- Added `benchmark_pixel_doubling.py` for a local 4K benchmark and `test_pixel_doubling_fast_path.py` for pixel-exact regression coverage.
 
-## 🚀 Building from Source
 
-1. Clone or download this repository.
-2. Install the dependencies listed in `requirements.txt`.
-3. Make sure the required graphics drivers and FFmpeg components are available.
-4. Run `build_windows.bat` to build the Windows executable.
+## Resolution-based MP4 bitrate profiles (2026-11-28)
+- Normal 1920×1080 exports use a 200 Mbit/s target; the exception is Random Pixel CPU H.264 with 2×2–32×32 pixel doubling, which uses 300 Mbit/s.
+- 3840×2160 exports use a 300 Mbit/s target.
+- The general targets apply at 30, 60, and 120 FPS across CPU software encoding and NVIDIA NVENC. Random Pixel CPU H.264 with 2×2–32×32 pixel doubling uses 300 Mbit/s, including at 1080p.
+- The general profiles apply to random-video, rotating-image, and Fractal Animation Studio MP4 exports for both H.264 and H.265, except for Random Pixel CPU H.264 with 2×2–32×32 pixel doubling, which uses 300 Mbit/s.
+- Random-video exports at 1×1 always use codec-specific constant-quality mode at every resolution, because full-resolution random noise is difficult to compress cleanly with fixed bitrate targets. Pixel-doubled exports (2×2 and above) continue using the resolution-based fixed bitrate profiles.
+- Other custom resolutions retain their requested/default bitrate.
+- Added test_video_bitrate_profiles.py to cover profile selection and CPU/GPU encoder arguments.
+- For 1×1 H.265 quality mode, CPU x265 and NVENC HEVC share a 500 Mbit/s maximum-bitrate ceiling at every supported resolution, with a one-second VBV buffer.
 
-The application can also be launched directly through its Python entry point when the required dependencies are installed.
+H.264 1x1 bitrate ceiling update (2026-11-28): all 1x1 H.264 exports now use a shared 500 Mbit/s constrained-quality ceiling for both CPU x264 and NVIDIA NVENC, regardless of output resolution or frame rate. Pixel-doubled exports retain the existing resolution-based fixed-bitrate profiles.
 
----
 
-## 📦 Download
+## H.264 1×1 VBV buffer refinement (2026-11-29)
+- H.264 1×1 CPU x264 and NVIDIA NVENC exports retain the 500 Mbit/s maximum-rate setting at every supported resolution and frame rate.
+- Reduced the H.264 VBV buffer from 1,000 Mbit to 500 Mbit (one second at the configured maximum rate). The former 1,000 Mbit value was buffer capacity, not a 1,000 Mbit/s bitrate target, but it allowed larger short-term bursts.
+- CPU x264 now initializes its VBV buffer at 50% fullness (`vbv-init=0.5`) to reduce startup bursts on short, high-entropy clips.
+- H.265/HEVC, 2×2-and-higher fixed-bitrate profiles, and non-1×1 export behavior are unchanged.
 
-**Windows application:**
 
-[Pixel Generator on itch.io](https://kastrioth.itch.io/creative-procedural-graphics-application)
+## H.264 1×1 4K/120 stability and bitrate refinement (2026-11-29)
+- Raw RGB frame writes to FFmpeg now use a write-all loop. This is important for large 4K frames because an unbuffered pipe write can accept fewer bytes than requested; the previous code ignored the returned byte count and could shift rawvideo frame boundaries.
+- H.264 1×1 CPU and NVENC paths no longer force every frame to be an I-frame. They use a 10-second GOP with scene-cut insertion disabled, reducing the large bitrate spikes caused by all-I encoding.
+- CPU x264 retains CRF 12 and its 500 Mbit/s VBV maximum, with a two-second VBV buffer and variance AQ enabled to reduce quality pumping.
+- At 3840×2160/120 FPS, NVENC VBR-CQ 12 uses a 450 Mbit/s average target and a 500 Mbit/s peak ceiling. Other H.264 1×1 resolutions retain CQ mode with the shared 500 Mbit/s maximum.
+- Added regression tests for partial pipe writes, long-GOP encoder arguments, and exact 120-FPS frame counts.
 
-**Source code:**
+H.264 4K/120 1x1 rate-control adjustment (2026-11-29)
+Actual MediaInfo checks showed that 4K/120 H.264 exports averaged 545 Mbit/s on x264 and 1,008 Mbit/s on NVENC despite a 500 Mbit/s VBV declaration. The 4K/120 1x1 H.264 profile now uses explicit 500 Mbit/s CBR on both encoders, with a 500 Mbit VBV buffer and a 10-second GOP. x264 also disables MB-tree for this independent-random-frame workload and retains variance AQ. Other 1x1 resolutions retain their previous quality-driven paths; H.265 and pixel-doubled exports are unchanged.
 
-[GitHub Repository](https://github.com/KastriotH/pixel-generator)
+Random 1x1 video resolution safety limit (2026-11-29)
+- Random Pixel Generator video exports using 1x1 pixel doubling are limited to 1920x1080 because fully independent random frames at higher resolutions can overwhelm encoders and cause unreliable playback in media players.
+- The Export Video button is disabled when this limit applies and an on-screen explanation is shown. The export method also enforces the same guard.
+- This restriction is limited to Random Pixel Generator video exports. High-resolution random image generation and PNG exports remain available, and Fractal Generator video exports are not restricted.
 
----
 
-## 🔧 Project Information
+### Random Pixel CPU H.264 bitrate adjustment (2026-11-29)
 
-- **Project:** Pixel Generator
-- **Version:** 1.7
-- **Platform:** Windows 10 / Windows 11
-- **Application type:** Procedural Graphics Generator
-- **Developer:** Kastriot Hoxha
+Random Pixel video exports using 2x2 through 32x32 pixel doubling now use a
+300 Mbit/s fixed target when encoded with the CPU libx264 encoder. This is a
+targeted response to 1080p/120 FPS artifacting observed with 2x2 and 3x3
+patterns. The 1x1 constant-quality profile, NVENC H.264, H.265, and all Fractal
+Generator video exports keep their previous rate-control settings.
 
----
+## Fractal workspace export and menu cleanup (2026-11-29)
+- Disabled the main **Export Video** action while the active workspace is Fractal Render. That action would otherwise encode a repeated static fractal snapshot rather than an animation.
+- Added an on-screen explanation directing users to **Fractal Tools → Fractal Animation Studio** for animated fractal video exports.
+- Added the same guard inside the standard export handler, so calling it directly cannot bypass the UI restriction.
+- Removed **Batch Generate 100 / 1,000 Fractals...** from the Fractal Tools menu. Other fractal tools and Fractal Animation Studio remain available.
+- Random Pixel video-export behavior and all Fractal Animation Studio exports are unchanged.
 
-## ❤️ About This Project
 
-Pixel Generator began as a personal experiment in random pixel generation and gradually evolved into a much larger graphics application.
+## Random number generation
 
-The project combines programming, mathematics, procedural generation, GPU computing, and visual experimentation.
+The application uses PCG64DXSM exclusively. The random-generator selector and alternative PRNG implementations have been removed. Seeds are generated internally; there are no user-facing seed controls.
 
-Its development is driven by curiosity, experimentation, performance improvements, and the exploration of unusual graphical possibilities.
+## Startup defaults and control grouping (2026-11-29)
+- The default renderer is now **CPU**. Automatic and GPU modes remain available. Older saved Automatic defaults migrate to CPU, while explicit Automatic selections made after this update continue to be remembered.
+- The default video codec is now **H.264**. H.265/HEVC remains available in the codec selector.
+- Renderer and Video codec are grouped side by side in a compact control group in the main Generate & Export row.
+- No rendering algorithms, encoder profiles, or export behavior were otherwise changed.
 
-**Generate something unexpected. Explore mathematical beauty. Create something unique.**
+## Current scanline effects
+The Screen effects dropdown retains the ordinary image effects plus only **True Scanlines**, **True Scanlines 2x**, **True Scanlines 1+2**, and **True Scanlines 2+3** from the former CRT/retro group. The other CRT/retro choices have been removed from the menu. All four scanline patterns use dedicated OpenCL 1.2 kernel branches when a compatible GPU is available and matching CPU fallbacks otherwise. They remain available in the shared preview and supported export paths.
+
+
+## Screen effects menu cleanup and True Scanlines 2x (2026-11-30)
+- Removed the other CRT/retro shader choices from the Screen effects dropdown; ordinary image effects remain available.
+- Kept **True Scanlines**: rows 2, 4, 6, ... are black and alternating rows retain the image.
+- Added **True Scanlines 2x**: repeating four-row pattern of image, image, black, black.
+- Both scanline effects use dedicated OpenCL 1.2 kernel branches when a compatible GPU is available and matching CPU fallbacks otherwise.
+- Both effects continue to work through the shared preview and supported export pipelines.
+
+
+## True Scanlines 2x (2026-11-30)
+- Removed the other CRT/retro effects from the Screen effects dropdown; standard image effects remain available.
+- Kept **True Scanlines**, where every even-numbered row is black and alternate rows retain the image.
+- Added **True Scanlines 2x**, repeating two original image rows followed by two pure-black rows.
+- Both patterns have OpenCL 1.2 implementations and matching CPU fallbacks for preview and supported exports.
+
+
+## True Scanlines 1+2 (2026-11-30)
+- Added **True Scanlines 1+2** to the Screen effects dropdown.
+- Pattern repeats every three rows: preserve row 1 at its original brightness, set rows 2 and 3 to pure black, then repeat.
+- Uses an OpenCL 1.2 kernel when available and a matching CPU fallback for previews and supported exports.
+
+
+## True Scanlines 1+2 (2026-11-30)
+- Added **True Scanlines 1+2** to the Screen effects dropdown.
+- Repeating three-row pattern: preserve row 1 at its original brightness, set rows 2 and 3 to pure black, then repeat.
+- Uses an OpenCL 1.2 kernel when available and a matching CPU fallback for previews and supported exports.
+
+
+## True Scanlines 2+3 (2026-11-30)
+- Added **True Scanlines 2+3** to the existing Screen effects dropdown.
+- Repeating five-row pattern: preserve rows 1 and 2 at their original brightness, then set rows 3, 4, and 5 to pure black.
+- Uses OpenCL 1.2 when available and a matching CPU fallback for previews and supported exports.
+
+### Sequential export filenames
+
+Every accepted PNG, GIF, and MP4 export receives the next number in one shared sequence, across Random Pixel and Fractal Generator/Fractal Animation Studio exports. The counter is saved in the per-user application settings folder and continues after restarting the application. Cancelling a Save dialog does not consume a number. Examples: `random pixel-1.mp4`, `random fractal-2.gif`, `random pixel-3.png`.
+
+### Random Pixel mouse controls (2026-11-30)
+In Render Pixel mode, the mouse wheel changes pixel doubling (wheel up increases block size, wheel down decreases it). Left-click and drag pans the image; newly exposed areas are filled with fresh random pixels using the current palette or color depth. Panning follows whole pixel-doubling blocks. A compact hint for these controls appears at the bottom of the Pixel Generator preview and is hidden in Fractal mode.
+
+### Cursor-centered image rotation (2026-12-01)
+Hold the right mouse button over a generated image and move horizontally. Each 10 screen pixels applies a 10-degree rotation around the cursor position captured when the drag started: right rotates clockwise, left rotates counterclockwise. The transform is recalculated from the original image to avoid repeated resampling. The image rotates first and the selected screen-shape mask is applied afterward, so the mask remains fixed. This manual transform appears in the preview and PNG save; GIF/MP4 animation exports retain their separate rotation controls. Regression coverage: `test_cursor_image_rotation.py`.
+
+
+### GIF rotation fix (2026-11-30)
+- The main Random Pixel animated GIF export now honors the main Image Rotation angle and Clockwise/Counterclockwise direction controls.
+- Rotation is progressive across the GIF frames, matching the MP4 export behavior, and is applied before the selected screen effect so scanline rows remain horizontal in the final image.
+
+### Selectable GIF frame rates (2026-11-30)
+- Replaced the former fixed 30-FPS GIF timing with a visible two-position toggle switch (**25 FPS / 50 FPS**), defaulting to 25 FPS.
+- A visible pill-shaped toggle switch appears immediately after the GIF resolution menu in the main window and Fractal Animation Studio; both controls share the same selected rate.
+- Random Pixel GIF and Fractal Animation Studio GIF exports use the selected frame rate. MP4 frame-rate controls are unchanged.
+- 25 FPS uses exact 40 ms frame delays; 50 FPS uses exact 20 ms frame delays, matching GIF's 10 ms timing units and preserving exact selected whole-second durations.
+
+### Animation & Export Settings
+
+The expandable **Show Animation & Export Settings** panel contains the Renderer and Video codec selectors, along with video/GIF duration, frame rate, GIF resolution, GIF frame-rate switch, and image rotation controls.
+
+
+## Screen-shape video rotation and performance refinement (2026-11-30)
+- Fixed masked MP4 exports so the selected screen silhouette is applied to the source image before rotation. The mask and image now rotate together in Random Pixel and Fractal Animation Studio video exports.
+- The OpenCL video rotation kernel now samples the cached screen alpha mask alongside the image, applying mask and rotation in one GPU pass instead of transferring a separately masked frame through the CPU.
+- CPU fallback masking now uses a parallel Numba integer kernel with cached antialiased masks, replacing full-frame float32 conversion, multiplication, clipping and multiple temporary arrays.
+- The selected shape is cached by resolution and shape; unchanged cached masks are not regenerated for each video frame.
+- Added regression coverage for CPU and OpenCL-dispatch paths, mask/image rotation synchronization, and pixel-exact integer alpha blending.
+
+## Rotation-safe screen-shape masks (2026-11-30)
+- Fixed non-circular screen masks drifting away from the rotation pivot and clipping at the top or other frame edges during rotating exports.
+- When rotation is enabled, the mask's alpha centroid is moved to the image center and the silhouette is uniformly fitted inside the frame's inscribed circle with a resampling safety margin.
+- The image and mask continue to rotate together in MP4 and GIF exports. This keeps asymmetric shapes such as Star, Triangle, Kite, Heart, and Crescent centered throughout the rotation.
+- Circle retains its original size because it is rotationally invariant. With rotation disabled, all shapes retain their previous on-screen size and placement.
+- Applied consistently to CPU and OpenCL video paths, Random Pixel GIFs, and Fractal Animation Studio GIF/MP4 exports.
+- Added regression coverage across all non-circular shapes, landscape/portrait/square resolutions, and rotation angles up to 720 degrees.
+
+### Fractal Animation Studio zoom
+
+- The Zoom factor selector includes **0**, meaning no zoom: the current fractal viewport stays fixed for the animation. Rotation and all other animation settings continue to work. Existing positive zoom choices keep their prior behavior.

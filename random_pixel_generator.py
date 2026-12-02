@@ -1,4 +1,5 @@
 import json
+import hashlib
 import math
 from functools import lru_cache
 import os
@@ -484,8 +485,6 @@ OPENCL_BENCH_REPEATS = 3
 OPENCL_GPU_CHUNK_ROWS = 256
 _OPENCL_RENDERER_CACHE = {}
 _OPENCL_RENDERER_LOCK = threading.Lock()
-_CURSOR_ROTATION_LAST_BACKEND = "Not used"
-_CURSOR_ROTATION_LAST_ERROR = None
 _RENDER_BACKEND_TUNING_LOCK = threading.Lock()
 
 # Automatic Numba thread tuning. Calibration is done once per CPU/Numba
@@ -567,6 +566,8 @@ IMAGE_RESOLUTION_LOOKUP = {
     for label, width, height in IMAGE_RESOLUTION_PRESETS
 }
 DEFAULT_IMAGE_RESOLUTION = (1920, 1080)
+# Keep the main UI compact; output resolution controls the render, not window width.
+DEFAULT_MAIN_WINDOW_WIDTH = 1450
 DEFAULT_IMAGE_RESOLUTION_LABEL = "16:9 — 1920 × 1080"
 
 
@@ -1683,6 +1684,164 @@ __kernel void pg_rotate_rgb_video_frames(
 }
 """
 
+OPENCL_CURSOR_ROTATION_KERNEL_SOURCE = r"""
+__kernel void pg_cursor_rotate_rgb(
+    __global const uchar *input_pixels,
+    __global uchar *output_pixels,
+    const int width,
+    const int height,
+    const float m00, const float m01, const float m02,
+    const float m10, const float m11, const float m12)
+{
+    const int x = (int)get_global_id(0);
+    const int y = (int)get_global_id(1);
+    if (x >= width || y >= height) return;
+
+    const float ox = (float)x + 0.5f;
+    const float oy = (float)y + 0.5f;
+    const float sx_edge = m00 * ox + m01 * oy + m02;
+    const float sy_edge = m10 * ox + m11 * oy + m12;
+    const int period_x = max(1, width * 2);
+    const int period_y = max(1, height * 2);
+    int sx = ((int)floor(sx_edge)) % period_x;
+    int sy = ((int)floor(sy_edge)) % period_y;
+    if (sx < 0) sx += period_x;
+    if (sy < 0) sy += period_y;
+    if (sx >= width) sx = period_x - 1 - sx;
+    if (sy >= height) sy = period_y - 1 - sy;
+
+    const int source_index = (sy * width + sx) * 3;
+    const int output_index = (y * width + x) * 3;
+    output_pixels[output_index] = input_pixels[source_index];
+    output_pixels[output_index + 1] = input_pixels[source_index + 1];
+    output_pixels[output_index + 2] = input_pixels[source_index + 2];
+}
+"""
+
+
+OPENCL_IMAGE_PROCESSING_KERNEL_SOURCE = r"""
+__kernel void pg_build_pixel_width_map(
+    __global const uchar *width_choices,
+    __global int *x_map,
+    const int grid_width,
+    const int grid_height)
+{
+    const int y = (int)get_global_id(0);
+    if (y >= grid_height) return;
+    const int row_offset = y * grid_width;
+    int x = 0;
+    while (x < grid_width) {
+        const int run_width = max(1, (int)width_choices[row_offset + x]);
+        const int end_x = min(grid_width, x + run_width);
+        for (int xx = x; xx < end_x; ++xx)
+            x_map[row_offset + xx] = x;
+        x = end_x;
+    }
+}
+
+__kernel void pg_pixelate_rgb(
+    __global const uchar *input_pixels,
+    __global uchar *output_pixels,
+    __global const int *x_map,
+    const int width,
+    const int height,
+    const int pixel_size,
+    const int grid_width,
+    const int random_width_enabled)
+{
+    const int x = (int)get_global_id(0);
+    const int y = (int)get_global_id(1);
+    if (x >= width || y >= height) return;
+
+    const int grid_x = min(grid_width - 1, x / pixel_size);
+    const int grid_y = y / pixel_size;
+    const int source_grid_x = random_width_enabled
+        ? x_map[grid_y * grid_width + grid_x] : grid_x;
+    const int source_x = min(width - 1, source_grid_x * pixel_size);
+    const int source_y = min(height - 1, grid_y * pixel_size);
+    const int source_index = (source_y * width + source_x) * 3;
+    const int output_index = (y * width + x) * 3;
+    output_pixels[output_index] = input_pixels[source_index];
+    output_pixels[output_index + 1] = input_pixels[source_index + 1];
+    output_pixels[output_index + 2] = input_pixels[source_index + 2];
+}
+
+__kernel void pg_build_pixel_width_map_batch(
+    __global const uchar *width_choices,
+    __global int *x_map,
+    const int grid_width,
+    const int grid_height,
+    const int batch_count)
+{
+    const int y = (int)get_global_id(0);
+    const int frame = (int)get_global_id(1);
+    if (y >= grid_height || frame >= batch_count) return;
+    const int row_offset = (frame * grid_height + y) * grid_width;
+    int x = 0;
+    while (x < grid_width) {
+        const int run_width = max(1, (int)width_choices[row_offset + x]);
+        const int end_x = min(grid_width, x + run_width);
+        for (int xx = x; xx < end_x; ++xx)
+            x_map[row_offset + xx] = x;
+        x = end_x;
+    }
+}
+
+__kernel void pg_expand_rgb_grid_batch(
+    __global const uchar *input_grids,
+    __global uchar *output_frames,
+    __global const int *x_map,
+    const int output_width,
+    const int output_height,
+    const int pixel_size,
+    const int grid_width,
+    const int grid_height,
+    const int batch_count,
+    const int random_width_enabled)
+{
+    const int x = (int)get_global_id(0);
+    const int y = (int)get_global_id(1);
+    const int frame = (int)get_global_id(2);
+    if (x >= output_width || y >= output_height || frame >= batch_count) return;
+    const int grid_x = min(grid_width - 1, x / pixel_size);
+    const int grid_y = min(grid_height - 1, y / pixel_size);
+    const int row_offset = (frame * grid_height + grid_y) * grid_width;
+    const int source_grid_x = random_width_enabled
+        ? x_map[row_offset + grid_x] : grid_x;
+    const int source_index = ((frame * grid_height + grid_y) * grid_width
+        + source_grid_x) * 3;
+    const int output_index = ((frame * output_height + y) * output_width + x) * 3;
+    output_frames[output_index] = input_grids[source_index];
+    output_frames[output_index + 1] = input_grids[source_index + 1];
+    output_frames[output_index + 2] = input_grids[source_index + 2];
+}
+
+__kernel void pg_grayscale_rgb(
+    __global const uchar *input_pixels,
+    __global uchar *output_pixels,
+    const int pixel_count,
+    const int levels)
+{
+    const int index = (int)get_global_id(0);
+    if (index >= pixel_count) return;
+    const int offset = index * 3;
+    const uint red = (uint)input_pixels[offset];
+    const uint green = (uint)input_pixels[offset + 1];
+    const uint blue = (uint)input_pixels[offset + 2];
+    uint luminance = (77u * red + 150u * green + 29u * blue + 128u) >> 8;
+    if (levels < 256) {
+        const uint intervals = (uint)(levels - 1);
+        const uint shade = (luminance * intervals + 127u) / 255u;
+        luminance = (shade * 255u + intervals / 2u) / intervals;
+    }
+    const uchar value = (uchar)luminance;
+    output_pixels[offset] = value;
+    output_pixels[offset + 1] = value;
+    output_pixels[offset + 2] = value;
+}
+"""
+
+
 OPENCL_CRT_KERNEL_SOURCE = r"""
 inline float3 pg_crt_read_rgb(
     __global const uchar *input_pixels,
@@ -1735,64 +1894,6 @@ __kernel void pg_apply_crt_effects(
 """
 
 
-OPENCL_CURSOR_ROTATION_KERNEL_SOURCE = r"""
-__kernel void pg_cursor_rotate_rgb_reflect(
-    __global const uchar *input_pixels,
-    __global uchar *output_pixels,
-    const int width,
-    const int height,
-    const float inverse_00,
-    const float inverse_01,
-    const float inverse_02,
-    const float inverse_10,
-    const float inverse_11,
-    const float inverse_12,
-    __global const uchar *shape_alpha,
-    const int apply_shape_mask)
-{
-    const int x = (int)get_global_id(0);
-    const int y = (int)get_global_id(1);
-    if (x >= width || y >= height) return;
-
-    // Transform pixel centers, matching the CPU affine implementation.
-    const float output_x = (float)x + 0.5f;
-    const float output_y = (float)y + 0.5f;
-    const float source_x_edge = inverse_00 * output_x
-        + inverse_01 * output_y + inverse_02;
-    const float source_y_edge = inverse_10 * output_x
-        + inverse_11 * output_y + inverse_12;
-
-    // Mirror-repeat source coordinates so rotation never reveals empty corners.
-    const int period_x = max(1, width * 2);
-    const int period_y = max(1, height * 2);
-    int source_x = (int)floor(source_x_edge) % period_x;
-    int source_y = (int)floor(source_y_edge) % period_y;
-    if (source_x < 0) source_x += period_x;
-    if (source_y < 0) source_y += period_y;
-    if (source_x >= width) source_x = period_x - 1 - source_x;
-    if (source_y >= height) source_y = period_y - 1 - source_y;
-
-    const int input_index = (source_y * width + source_x) * 3;
-    const int output_index = (y * width + x) * 3;
-    int red = (int)input_pixels[input_index];
-    int green = (int)input_pixels[input_index + 1];
-    int blue = (int)input_pixels[input_index + 2];
-
-    // Apply the screen aperture after rotating the image, keeping the mask fixed.
-    if (apply_shape_mask != 0) {
-        const int alpha = (int)shape_alpha[y * width + x];
-        red = (red * alpha + 127) / 255;
-        green = (green * alpha + 127) / 255;
-        blue = (blue * alpha + 127) / 255;
-    }
-
-    output_pixels[output_index] = (uchar)red;
-    output_pixels[output_index + 1] = (uchar)green;
-    output_pixels[output_index + 2] = (uchar)blue;
-}
-"""
-
-
 class OpenCLFractalRenderer:
     """OpenCL escape-time renderer; one work-item computes one image pixel."""
 
@@ -1806,15 +1907,6 @@ class OpenCLFractalRenderer:
         self.device = device
         self._crt_lock = threading.Lock()
         self._crt_program = None
-        self._cursor_rotation_lock = threading.Lock()
-        self._cursor_rotation_program = None
-        self._cursor_rotation_input_buffer = None
-        self._cursor_rotation_output_buffer = None
-        self._cursor_rotation_buffer_capacity = 0
-        self._cursor_rotation_source_key = None
-        self._cursor_rotation_shape_key = None
-        self._cursor_rotation_shape_buffer = None
-        self._cursor_rotation_empty_shape_buffer = None
         try:
             self.context = cl.Context(devices=[device])
             self.queue = cl.CommandQueue(self.context, device=device)
@@ -1829,114 +1921,6 @@ class OpenCLFractalRenderer:
                 "Update the GPU driver and verify that its OpenCL runtime is installed. "
                 f"OpenCL details: {type(exc).__name__}: {exc}"
             ) from exc
-
-    def _ensure_cursor_rotation_kernel(self):
-        """Compile the interactive image-rotation kernel once per OpenCL device."""
-        if self._cursor_rotation_program is not None:
-            return
-        try:
-            self._cursor_rotation_program = cl.Program(
-                self.context, OPENCL_CURSOR_ROTATION_KERNEL_SOURCE
-            ).build(options=["-cl-std=CL1.2"])
-            self.cursor_rotation_kernel = cl.Kernel(
-                self._cursor_rotation_program, "pg_cursor_rotate_rgb_reflect"
-            )
-            self._cursor_rotation_empty_shape_buffer = cl.Buffer(
-                self.context, cl.mem_flags.READ_ONLY, size=1
-            )
-        except Exception as exc:
-            self._cursor_rotation_program = None
-            raise RuntimeError(
-                f"Could not compile interactive rotation kernel on "
-                f"{opencl_device_label(self.device)}: {type(exc).__name__}: {exc}"
-            ) from exc
-
-    def apply_cursor_rotation(self, rgb_frame, inverse_transform, screen_shape="Default", cache_key=None):
-        """Rotate one RGB image on the GPU and apply its fixed screen mask in the same pass.
-
-        ``cache_key`` lets an active mouse drag upload the unchanged source image only
-        once; subsequent angle changes reuse its device buffer and skip repeated host
-        image conversion. Only the transformed preview is copied back to the CPU.
-        """
-        if isinstance(rgb_frame, Image.Image):
-            width, height = rgb_frame.size
-            frame_source = rgb_frame
-        else:
-            frame_source = np.asarray(rgb_frame, dtype=np.uint8)
-            if frame_source.ndim != 3 or frame_source.shape[2] != 3:
-                raise ValueError("Cursor rotation input must have shape (height, width, 3).")
-            height, width, _channels = frame_source.shape
-        if width < 1 or height < 1:
-            raise ValueError("Cursor rotation input dimensions must be positive.")
-        selected_shape = normalize_screen_shape(screen_shape)
-        matrix = np.asarray(inverse_transform, dtype=np.float32)
-        if matrix.shape != (3, 3):
-            raise ValueError("Cursor rotation inverse transform must be a 3×3 matrix.")
-        self._ensure_cursor_rotation_kernel()
-        flags = cl.mem_flags
-
-        with self._cursor_rotation_lock:
-            need_upload = cache_key is None or cache_key != self._cursor_rotation_source_key
-            if (self._cursor_rotation_input_buffer is None
-                    or self._cursor_rotation_buffer_capacity < width * height * 3):
-                required_bytes = int(width * height * 3)
-                self._cursor_rotation_input_buffer = cl.Buffer(
-                    self.context, flags.READ_ONLY, size=required_bytes
-                )
-                self._cursor_rotation_output_buffer = cl.Buffer(
-                    self.context, flags.WRITE_ONLY, size=required_bytes
-                )
-                self._cursor_rotation_buffer_capacity = required_bytes
-                self._cursor_rotation_source_key = None
-                need_upload = True
-
-            if need_upload:
-                if isinstance(frame_source, Image.Image):
-                    frame = np.ascontiguousarray(np.asarray(frame_source, dtype=np.uint8))
-                else:
-                    frame = np.ascontiguousarray(frame_source, dtype=np.uint8)
-                if frame.shape != (height, width, 3):
-                    raise ValueError("Cursor rotation input must be an RGB image.")
-                cl.enqueue_copy(
-                    self.queue, self._cursor_rotation_input_buffer, frame,
-                    is_blocking=False,
-                )
-                self._cursor_rotation_source_key = cache_key
-
-            apply_mask = selected_shape != "Default"
-            if apply_mask:
-                shape_key = (width, height, selected_shape)
-                if shape_key != self._cursor_rotation_shape_key:
-                    alpha = np.ascontiguousarray(
-                        _screen_shape_alpha_mask(width, height, selected_shape),
-                        dtype=np.uint8,
-                    )
-                    self._cursor_rotation_shape_buffer = cl.Buffer(
-                        self.context,
-                        flags.READ_ONLY | flags.COPY_HOST_PTR,
-                        hostbuf=alpha,
-                    )
-                    self._cursor_rotation_shape_key = shape_key
-                shape_buffer = self._cursor_rotation_shape_buffer
-            else:
-                shape_buffer = self._cursor_rotation_empty_shape_buffer
-
-            self.cursor_rotation_kernel(
-                self.queue, (width, height), None,
-                self._cursor_rotation_input_buffer,
-                self._cursor_rotation_output_buffer,
-                np.int32(width), np.int32(height),
-                np.float32(matrix[0, 0]), np.float32(matrix[0, 1]),
-                np.float32(matrix[0, 2]), np.float32(matrix[1, 0]),
-                np.float32(matrix[1, 1]), np.float32(matrix[1, 2]),
-                shape_buffer, np.int32(1 if apply_mask else 0),
-            )
-            output = np.empty((height, width, 3), dtype=np.uint8)
-            cl.enqueue_copy(
-                self.queue, output, self._cursor_rotation_output_buffer,
-                is_blocking=True,
-            )
-        return Image.fromarray(output, mode="RGB")
 
     def _ensure_video_kernels(self):
         """Build the lightweight video kernels lazily on the selected OpenCL device."""
@@ -1963,6 +1947,274 @@ class OpenCLFractalRenderer:
                 f"Could not compile the OpenCL video kernels on "
                 f"{opencl_device_label(self.device)}: {type(exc).__name__}: {exc}"
             ) from exc
+
+    def _ensure_cursor_rotation_kernel(self):
+        """Compile the interactive cursor-rotation kernel once per GPU renderer."""
+        if getattr(self, "_cursor_rotation_kernel", None) is not None:
+            return
+        program = cl.Program(
+            self.context, OPENCL_CURSOR_ROTATION_KERNEL_SOURCE
+        ).build(options=["-cl-std=CL1.2"])
+        self._cursor_rotation_program = program
+        self._cursor_rotation_kernel = cl.Kernel(program, "pg_cursor_rotate_rgb")
+
+    def rotate_cursor_rgb(self, image, inverse_matrix):
+        """Rotate one RGB image on OpenCL, retaining the source buffer between drags."""
+        self._ensure_cursor_rotation_kernel()
+        # Keep a strong reference to the PIL source so its identity cannot be reused.
+        source_is_cached = (
+            getattr(self, "_cursor_rotation_source_image", None) is image
+        )
+        if source_is_cached:
+            height, width, channels = self._cursor_rotation_source_shape
+        else:
+            source_image = image.convert("RGB")
+            pixels = np.ascontiguousarray(np.asarray(source_image, dtype=np.uint8))
+            height, width, channels = pixels.shape
+        if channels != 3 or width < 1 or height < 1:
+            raise ValueError("OpenCL cursor rotation requires a non-empty RGB image.")
+        required_bytes = int(width * height * 3)
+        if (not source_is_cached
+                or getattr(self, "_cursor_rotation_source_capacity", 0) < required_bytes):
+            self._cursor_rotation_input_buffer = cl.Buffer(
+                self.context, cl.mem_flags.READ_ONLY, size=required_bytes
+            )
+            cl.enqueue_copy(
+                self.queue, self._cursor_rotation_input_buffer,
+                pixels, is_blocking=False,
+            )
+            self._cursor_rotation_source_image = image
+            self._cursor_rotation_source_shape = (height, width, channels)
+            self._cursor_rotation_source_capacity = required_bytes
+        if (getattr(self, "_cursor_rotation_output_buffer", None) is None
+                or getattr(self, "_cursor_rotation_output_capacity", 0) < required_bytes):
+            self._cursor_rotation_output_buffer = cl.Buffer(
+                self.context, cl.mem_flags.WRITE_ONLY, size=required_bytes
+            )
+            self._cursor_rotation_output_capacity = required_bytes
+        inverse = np.asarray(inverse_matrix, dtype=np.float32).reshape(3, 3)
+        self._cursor_rotation_kernel(
+            self.queue, (width, height), None,
+            self._cursor_rotation_input_buffer,
+            self._cursor_rotation_output_buffer,
+            np.int32(width), np.int32(height),
+            np.float32(inverse[0, 0]), np.float32(inverse[0, 1]), np.float32(inverse[0, 2]),
+            np.float32(inverse[1, 0]), np.float32(inverse[1, 1]), np.float32(inverse[1, 2]),
+        )
+        # Allocate from the cached dimensions, not ``pixels``: on cache hits
+        # the source array is intentionally not rebuilt or copied from the host.
+        # Referencing ``pixels`` here used to raise UnboundLocalError on the
+        # second drag update, causing _refresh_image_preview to silently fall
+        # back to the CPU renderer.
+        output = np.empty((height, width, 3), dtype=np.uint8)
+        cl.enqueue_copy(
+            self.queue, output, self._cursor_rotation_output_buffer,
+            is_blocking=True,
+        )
+        return Image.fromarray(output, mode="RGB")
+
+
+    def _ensure_image_processing_kernels(self):
+        """Compile GPU pixel-doubling and grayscale kernels once per device."""
+        if getattr(self, "_image_processing_program", None) is not None:
+            return
+        program = cl.Program(
+            self.context, OPENCL_IMAGE_PROCESSING_KERNEL_SOURCE
+        ).build(options=["-cl-std=CL1.2"])
+        self._image_processing_program = program
+        self._pixel_width_map_kernel = cl.Kernel(
+            program, "pg_build_pixel_width_map"
+        )
+        self._pixelate_rgb_kernel = cl.Kernel(program, "pg_pixelate_rgb")
+        self._grayscale_rgb_kernel = cl.Kernel(program, "pg_grayscale_rgb")
+        self._pixel_width_map_batch_kernel = cl.Kernel(
+            program, "pg_build_pixel_width_map_batch"
+        )
+        self._expand_rgb_grid_batch_kernel = cl.Kernel(
+            program, "pg_expand_rgb_grid_batch"
+        )
+
+    def pixelate_rgb(
+        self, image, pixel_size=1, random_pixel_width=False,
+        random_width_seed=None,
+    ):
+        """Pixel-double an RGB image on OpenCL, optionally varying horizontal widths."""
+        self._ensure_image_processing_kernels()
+        pixel_size = int(pixel_size)
+        if not 1 <= pixel_size <= 32:
+            raise ValueError("Pixel size must be between 1x1 and 32x32.")
+        source_is_cached = (
+            getattr(self, "_pixelate_source_image", None) is image
+            and getattr(self, "_pixelate_source_buffer", None) is not None
+        )
+        if source_is_cached:
+            height, width = self._pixelate_source_shape
+        else:
+            source_pixels = np.ascontiguousarray(
+                np.asarray(image.convert("RGB"), dtype=np.uint8)
+            )
+            height, width, channels = source_pixels.shape
+            if channels != 3 or width < 1 or height < 1:
+                raise ValueError("OpenCL pixel doubling requires a non-empty RGB image.")
+        grid_width = (width + pixel_size - 1) // pixel_size
+        grid_height = (height + pixel_size - 1) // pixel_size
+        required_bytes = int(width * height * 3)
+        if (not source_is_cached
+                or getattr(self, "_pixelate_source_capacity", 0) < required_bytes):
+            self._pixelate_source_buffer = cl.Buffer(
+                self.context, cl.mem_flags.READ_ONLY, size=required_bytes
+            )
+            cl.enqueue_copy(
+                self.queue, self._pixelate_source_buffer,
+                source_pixels, is_blocking=False,
+            )
+            self._pixelate_source_image = image
+            self._pixelate_source_shape = (height, width)
+            self._pixelate_source_capacity = required_bytes
+
+        if random_pixel_width:
+            rng = (
+                np.random.Generator(np.random.PCG64DXSM(int(random_width_seed)))
+                if random_width_seed is not None else create_random_generator()
+            )
+            width_choices = np.ascontiguousarray(
+                rng.integers(
+                    1, 5, size=(grid_height, grid_width), dtype=np.uint8
+                )
+            )
+            choices_buffer = cl.Buffer(
+                self.context,
+                cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR,
+                hostbuf=width_choices,
+            )
+            map_buffer = cl.Buffer(
+                self.context, cl.mem_flags.READ_WRITE,
+                size=int(grid_width * grid_height * np.dtype(np.int32).itemsize),
+            )
+            self._pixel_width_map_kernel(
+                self.queue, (grid_height,), None,
+                choices_buffer, map_buffer,
+                np.int32(grid_width), np.int32(grid_height),
+            )
+        else:
+            # The kernel never dereferences this one-byte placeholder when the
+            # random-width flag is false.
+            map_buffer = cl.Buffer(
+                self.context, cl.mem_flags.READ_ONLY, size=np.dtype(np.int32).itemsize
+            )
+
+        output_bytes = required_bytes
+        if (getattr(self, "_pixelate_output_buffer", None) is None
+                or getattr(self, "_pixelate_output_capacity", 0) < output_bytes):
+            self._pixelate_output_buffer = cl.Buffer(
+                self.context, cl.mem_flags.WRITE_ONLY, size=output_bytes
+            )
+            self._pixelate_output_capacity = output_bytes
+        self._pixelate_rgb_kernel(
+            self.queue, (width, height), None,
+            self._pixelate_source_buffer, self._pixelate_output_buffer,
+            map_buffer, np.int32(width), np.int32(height),
+            np.int32(pixel_size), np.int32(grid_width),
+            np.int32(bool(random_pixel_width)),
+        )
+        output = np.empty((height, width, 3), dtype=np.uint8)
+        cl.enqueue_copy(
+            self.queue, output, self._pixelate_output_buffer, is_blocking=True
+        )
+        return Image.fromarray(output, mode="RGB")
+
+    def expand_rgb_grid_batch(
+        self, grids, output_width, output_height, pixel_size=1,
+        width_choices=None,
+    ):
+        """Expand PCG64DXSM-generated low-resolution RGB grids on OpenCL."""
+        self._ensure_image_processing_kernels()
+        source = np.asarray(grids, dtype=np.uint8)
+        if source.ndim != 4 or source.shape[-1] != 3:
+            raise ValueError("OpenCL grid expansion expects (N, H, W, 3) RGB grids.")
+        source = np.ascontiguousarray(source)
+        batch_count, grid_height, grid_width, _channels = source.shape
+        output_width, output_height = int(output_width), int(output_height)
+        pixel_size = int(pixel_size)
+        if min(batch_count, grid_width, grid_height, output_width, output_height, pixel_size) < 1:
+            raise ValueError("OpenCL grid expansion dimensions must be positive.")
+        expected_grid_width = (output_width + pixel_size - 1) // pixel_size
+        expected_grid_height = (output_height + pixel_size - 1) // pixel_size
+        if (grid_width, grid_height) != (expected_grid_width, expected_grid_height):
+            raise ValueError("Source grid dimensions do not match output resolution and pixel size.")
+        random_width_enabled = width_choices is not None
+        if random_width_enabled:
+            choices = np.ascontiguousarray(np.asarray(width_choices, dtype=np.uint8))
+            if choices.shape != (batch_count, grid_height, grid_width):
+                raise ValueError("Random-width choices must match the RGB grid batch.")
+            if np.any((choices < 1) | (choices > 4)):
+                raise ValueError("Random pixel widths must be between 1 and 4.")
+            choice_buffer = cl.Buffer(
+                self.context, cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR,
+                hostbuf=choices,
+            )
+            map_buffer = cl.Buffer(
+                self.context, cl.mem_flags.READ_WRITE,
+                size=int(batch_count * grid_height * grid_width * np.dtype(np.int32).itemsize),
+            )
+            self._pixel_width_map_batch_kernel(
+                self.queue, (grid_height, batch_count), None,
+                choice_buffer, map_buffer, np.int32(grid_width),
+                np.int32(grid_height), np.int32(batch_count),
+            )
+        else:
+            # A one-element placeholder is safe because the kernel never reads it.
+            map_buffer = cl.Buffer(
+                self.context, cl.mem_flags.READ_ONLY,
+                size=np.dtype(np.int32).itemsize,
+            )
+        source_buffer = cl.Buffer(
+            self.context, cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR,
+            hostbuf=source,
+        )
+        output_shape = (batch_count, output_height, output_width, 3)
+        output = np.empty(output_shape, dtype=np.uint8)
+        output_buffer = cl.Buffer(
+            self.context, cl.mem_flags.WRITE_ONLY, size=int(output.nbytes)
+        )
+        self._expand_rgb_grid_batch_kernel(
+            self.queue, (output_width, output_height, batch_count), None,
+            source_buffer, output_buffer, map_buffer,
+            np.int32(output_width), np.int32(output_height),
+            np.int32(pixel_size), np.int32(grid_width), np.int32(grid_height),
+            np.int32(batch_count), np.int32(random_width_enabled),
+        )
+        cl.enqueue_copy(self.queue, output, output_buffer, is_blocking=True)
+        return output
+
+    def grayscale_rgb_batch(self, frames, depth=24):
+        """Convert one RGB image or a frame batch to depth-quantized grayscale on GPU."""
+        self._ensure_image_processing_kernels()
+        array = np.asarray(frames, dtype=np.uint8)
+        if array.ndim not in (3, 4) or array.shape[-1] != 3:
+            raise ValueError("OpenCL grayscale expects RGB image or RGB frame batch data.")
+        contiguous = np.ascontiguousarray(array)
+        pixel_count = int(contiguous.size // 3)
+        if pixel_count < 1:
+            return contiguous.copy()
+        levels = min(256, 1 << max(1, min(24, int(depth))))
+        byte_count = int(contiguous.nbytes)
+        input_buffer = cl.Buffer(
+            self.context,
+            cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR,
+            hostbuf=contiguous,
+        )
+        output_buffer = cl.Buffer(
+            self.context, cl.mem_flags.WRITE_ONLY, size=byte_count
+        )
+        self._grayscale_rgb_kernel(
+            self.queue, (pixel_count,), None,
+            input_buffer, output_buffer,
+            np.int32(pixel_count), np.int32(levels),
+        )
+        output = np.empty_like(contiguous)
+        cl.enqueue_copy(self.queue, output, output_buffer, is_blocking=True)
+        return output
 
     def _ensure_crt_kernels(self):
         """Compile the CRT post-processing kernels lazily on this OpenCL device."""
@@ -2868,6 +3120,9 @@ def calculate_bounded_window_geometry(
     edge_margin=8,
     decoration_width=24,
     decoration_height=52,
+    minimum_window_width=None,
+    fixed_window_width=None,
+    fixed_window_height=None,
 ):
     """Calculate window client size and position fully inside a screen work area.
 
@@ -2895,8 +3150,21 @@ def calculate_bounded_window_geometry(
         1, work_height - (2 * edge_margin) - decoration_height
     )
 
-    requested_width = max(520, image_width + 32)
+    requested_width = max(520, DEFAULT_MAIN_WINDOW_WIDTH)
+    if fixed_window_width is not None:
+        # The main window width is established at startup and is independent
+        # of the selected output resolution. Large image presets must not
+        # expand the control panel/window; the preview is fitted separately.
+        requested_width = max(520, int(fixed_window_width))
+    elif minimum_window_width is not None:
+        # Backwards-compatible lower-bound behavior for callers that need it.
+        requested_width = max(requested_width, int(minimum_window_width))
+    # Keep the preview workspace at a stable height across output resolutions.
+    # The selected image size controls the render/export dimensions, not the UI
+    # height; otherwise small presets collapse the preview area.
     requested_height = max(360, image_height + 150)
+    if fixed_window_height is not None:
+        requested_height = max(360, int(fixed_window_height))
     window_width = min(requested_width, available_width)
     window_height = min(requested_height, available_height)
 
@@ -3019,6 +3287,61 @@ def scale_rgb_grid(rgb_grid, width, height, pixel_size=1, bilinear=False):
     return np.ascontiguousarray(expanded)
 
 
+@njit(parallel=True, nogil=True, cache=False)
+def _apply_random_pixel_width_kernel(values, width_choices):
+    """Fast Numba kernel; each row is independent and keeps its original height."""
+    height, width = values.shape[:2]
+    output = np.empty_like(values)
+    if values.ndim == 2:
+        for y in prange(height):
+            x = 0
+            while x < width:
+                end = min(width, x + int(width_choices[y, x]))
+                color = values[y, x]
+                for xx in range(x, end):
+                    output[y, xx] = color
+                x = end
+    else:
+        channels = values.shape[2]
+        for y in prange(height):
+            x = 0
+            while x < width:
+                end = min(width, x + int(width_choices[y, x]))
+                for xx in range(x, end):
+                    for channel in range(channels):
+                        output[y, xx, channel] = values[y, x, channel]
+                x = end
+    return output
+
+
+def apply_random_pixel_width_grid(grid, rng=None):
+    """Expand horizontal runs to random widths of 1–4 grid pixels using Numba."""
+    values = np.ascontiguousarray(np.asarray(grid))
+    if values.ndim not in (2, 3):
+        raise ValueError("Pixel-width input must be a 2D or 3D image/grid.")
+    rng = create_random_generator() if rng is None else rng
+    height, width = values.shape[:2]
+    # Generate choices with the application's PCG64DXSM generator, then let
+    # Numba perform the expensive row/run expansion without Python pixel loops.
+    width_choices = rng.integers(1, 5, size=(height, width), dtype=np.uint8)
+    return _apply_random_pixel_width_kernel(values, width_choices)
+
+
+def apply_random_pixel_width_image(image, rng=None):
+    """Apply random horizontal widths to a Pillow image, preserving its mode."""
+    if not isinstance(image, Image.Image):
+        raise TypeError("image must be a Pillow image")
+    if image.mode not in ("P", "RGB"):
+        image = image.convert("RGB")
+    result = Image.fromarray(
+        apply_random_pixel_width_grid(np.asarray(image), rng=rng),
+        mode=image.mode,
+    )
+    if image.mode == "P" and image.getpalette() is not None:
+        result.putpalette(image.getpalette())
+    return result
+
+
 def generate_pixelated_rgb(width, height, depth, pixel_size=1, rng=None, bilinear=False):
     """Generate and expand a random RGB grid for 9–24-bit video frames."""
     pixel_size = int(pixel_size)
@@ -3032,8 +3355,33 @@ def generate_pixelated_rgb(width, height, depth, pixel_size=1, rng=None, bilinea
     )
 
 
+def generate_pixel_grid(width, height, depth, pixel_size=1, rng=None, palette=None):
+    """Generate the unexpanded RGB grid for a random-pixel video frame."""
+    pixel_size = int(pixel_size)
+    depth = int(depth)
+    if not 1 <= pixel_size <= 32:
+        raise ValueError("Pixel size must be between 1x1 and 32x32.")
+    if not 1 <= depth <= 24:
+        raise ValueError("Color depth must be between 1 and 24 bits.")
+    rng = create_random_generator() if rng is None else rng
+    grid_width = (int(width) + pixel_size - 1) // pixel_size
+    grid_height = (int(height) + pixel_size - 1) // pixel_size
+    if depth <= 8:
+        if palette is None:
+            palette = np.asarray(make_random_palette(depth, rng=rng), dtype=np.uint8)
+        palette = np.asarray(palette, dtype=np.uint8)
+        indices = rng.integers(
+            0, len(palette), size=(grid_height, grid_width), dtype=np.uint8
+        )
+        return np.ascontiguousarray(palette[indices], dtype=np.uint8)
+    return np.ascontiguousarray(
+        generate_rgb_pixels(grid_width, grid_height, depth, rng=rng), dtype=np.uint8
+    )
+
+
 def generate_pixelated_frame(
-    width, height, depth, pixel_size=1, rng=None, palette=None, bilinear=False
+    width, height, depth, pixel_size=1, rng=None, palette=None, bilinear=False,
+    random_pixel_width=False,
 ):
     """Generate one RGB video frame at the selected color depth and scale mode."""
     pixel_size = int(pixel_size)
@@ -3044,22 +3392,22 @@ def generate_pixelated_frame(
         raise ValueError("Color depth must be between 1 and 24 bits.")
     rng = create_random_generator() if rng is None else rng
 
-    grid_width = (int(width) + pixel_size - 1) // pixel_size
-    grid_height = (int(height) + pixel_size - 1) // pixel_size
-    if depth <= 8:
-        if palette is None:
-            palette = np.asarray(make_random_palette(depth, rng=rng), dtype=np.uint8)
-        palette = np.asarray(palette, dtype=np.uint8)
-        indices = rng.integers(
-            0, len(palette), size=(grid_height, grid_width), dtype=np.uint8
-        )
-        rgb_grid = palette[indices]
-    else:
-        rgb_grid = generate_rgb_pixels(grid_width, grid_height, depth, rng=rng)
+    rgb_grid = generate_pixel_grid(
+        width, height, depth, pixel_size=pixel_size, rng=rng, palette=palette
+    )
 
+    if random_pixel_width:
+        rgb_grid = apply_random_pixel_width_grid(rgb_grid, rng=rng)
     return scale_rgb_grid(
         rgb_grid, width, height, pixel_size=pixel_size, bilinear=bilinear
     )
+
+
+def _generate_pixelated_frame_with_width_mode(*args, random_pixel_width=False, **kwargs):
+    """Keep legacy frame-generator adapters compatible when the switch is off."""
+    if random_pixel_width:
+        kwargs["random_pixel_width"] = True
+    return generate_pixelated_frame(*args, **kwargs)
 
 
 def _hsv_to_rgb_array(hue, saturation=0.92, value=1.0):
@@ -3772,7 +4120,10 @@ def pan_random_image(image, dx, dy, depth, rng=None):
     return result
 
 
-def pixelate_image(image, pixel_size=1, bilinear=False):
+def pixelate_image(
+    image, pixel_size=1, bilinear=False, random_pixel_width=False,
+    random_width_seed=None,
+):
     """Apply square pixel blocks, optionally smoothing their transitions.
 
     The nearest-neighbour RGB/RGBA/grayscale path uses Pillow's native affine
@@ -3783,10 +4134,28 @@ def pixelate_image(image, pixel_size=1, bilinear=False):
     pixel_size = int(pixel_size)
     if not 1 <= pixel_size <= 32:
         raise ValueError("Pixel size must be between 1x1 and 32x32.")
+    width, height = image.size
+
+    if random_pixel_width:
+        # Work on the sampled pixel grid, not the full-resolution source, so
+        # each random width is multiplied by the current pixel-doubling size.
+        source_pixels = np.asarray(image)
+        sampled = source_pixels[::pixel_size, ::pixel_size]
+        width_rng = (
+            np.random.Generator(np.random.PCG64DXSM(int(random_width_seed)))
+            if random_width_seed is not None else create_random_generator()
+        )
+        sampled = apply_random_pixel_width_grid(sampled, rng=width_rng)
+        expanded = np.repeat(
+            np.repeat(sampled, pixel_size, axis=0), pixel_size, axis=1
+        )[:height, :width]
+        result = Image.fromarray(np.ascontiguousarray(expanded), mode=image.mode)
+        if image.mode == "P" and image.getpalette() is not None:
+            result.putpalette(image.getpalette())
+        return result
+
     if pixel_size == 1:
         return image
-
-    width, height = image.size
 
     if bilinear:
         source_pixels = np.asarray(image)
@@ -3840,6 +4209,29 @@ def pixelate_image(image, pixel_size=1, bilinear=False):
             result.putpalette(palette)
         return result
     return Image.fromarray(expanded.astype(np.uint8), mode=image.mode)
+
+
+# GUI-controlled final grayscale pass.  Kept at the shared RGB effect boundary so
+# previews and every random/fractal export path use identical processing.
+GRAYSCALE_MODE_ENABLED = False
+GRAYSCALE_COLOR_DEPTH = 1
+
+
+def apply_grayscale_to_rgb_array(frame):
+    """Convert RGB data to grayscale, retaining the selected depth's level count."""
+    array = np.asarray(frame, dtype=np.uint8)
+    if array.ndim not in (3, 4) or array.shape[-1] != 3:
+        raise ValueError("Grayscale input must be an RGB image or RGB frame batch.")
+    values = array.astype(np.uint16)
+    # Integer approximation of 0.2126 R + 0.7152 G + 0.0722 B.
+    luminance = (77 * values[..., 0] + 150 * values[..., 1] +
+                 29 * values[..., 2] + 128) >> 8
+    depth = max(1, min(24, int(GRAYSCALE_COLOR_DEPTH)))
+    levels = min(256, 1 << depth)
+    if levels < 256:
+        indices = (luminance * (levels - 1) + 127) // 255
+        luminance = (indices * 255 + (levels - 1) // 2) // (levels - 1)
+    return np.repeat(luminance[..., np.newaxis], 3, axis=-1).astype(np.uint8)
 
 
 SCREEN_EFFECT_OPTIONS = (
@@ -4177,9 +4569,10 @@ def _affine_transform_rgb_reflect(source, inverse):
     return output
 
 
-def _cursor_rotation_inverse_matrix(image_size, operations):
-    """Compose cursor-pivot rotations and return their output-to-source matrix."""
-    width, height = image_size
+def _cursor_rotation_inverse_matrix(operations, width, height):
+    """Compose cursor-centred rotations and return their inverse affine matrix."""
+    if width < 1 or height < 1:
+        return None
     forward = np.eye(3, dtype=np.float64)
     for operation in operations:
         try:
@@ -4193,9 +4586,6 @@ def _cursor_rotation_inverse_matrix(image_size, operations):
             raise ValueError("Cursor rotation angle must be finite.")
         if abs(angle_degrees) < 1e-12:
             continue
-
-        # Image coordinates have positive Y downward, so a positive angle is
-        # visually clockwise. This matches the rightward-drag behavior.
         radians = math.radians(angle_degrees)
         cosine = math.cos(radians)
         sine = math.sin(radians)
@@ -4206,8 +4596,7 @@ def _cursor_rotation_inverse_matrix(image_size, operations):
                 [cosine, -sine, pivot_x - cosine * pivot_x + sine * pivot_y],
                 [sine, cosine, pivot_y - sine * pivot_x - cosine * pivot_y],
                 [0.0, 0.0, 1.0],
-            ],
-            dtype=np.float64,
+            ], dtype=np.float64,
         )
         forward = around_pivot @ forward
     if np.allclose(forward, np.eye(3, dtype=np.float64), atol=1e-12):
@@ -4215,48 +4604,19 @@ def _cursor_rotation_inverse_matrix(image_size, operations):
     return np.ascontiguousarray(np.linalg.inv(forward), dtype=np.float64)
 
 
-def apply_cursor_rotation_operations(image, operations, screen_shape="Default", gpu_cache_key=None):
-    """Rotate image content around cursor pivots, preferring OpenCL GPU processing.
-
-    The screen-shape mask is applied after image rotation and remains stationary.
-    If OpenCL is unavailable or its kernel fails, the Numba CPU implementation is
-    used as a fallback. An active drag can pass ``gpu_cache_key`` to keep the
-    unmodified source image resident in GPU memory between mouse-motion events.
-    """
-    global _CURSOR_ROTATION_LAST_BACKEND, _CURSOR_ROTATION_LAST_ERROR
-    source = image if isinstance(image, Image.Image) and image.mode == "RGB" else image.convert("RGB")
+def apply_cursor_rotation_operations(image, operations):
+    """CPU fallback for cursor-centred image rotation with mirrored edge extension."""
+    source = image.convert("RGB")
     if not operations:
-        _CURSOR_ROTATION_LAST_BACKEND = "Not used"
-        _CURSOR_ROTATION_LAST_ERROR = None
         return source.copy()
-
     width, height = source.size
-    if width < 1 or height < 1:
-        return source
-    inverse = _cursor_rotation_inverse_matrix(source.size, operations)
+    inverse = _cursor_rotation_inverse_matrix(operations, width, height)
     if inverse is None:
-        _CURSOR_ROTATION_LAST_BACKEND = "No rotation"
-        _CURSOR_ROTATION_LAST_ERROR = None
-        return apply_screen_shape(source, screen_shape)
-
-    try:
-        renderer = get_opencl_renderer()
-        transformed = renderer.apply_cursor_rotation(
-            source, inverse, screen_shape=screen_shape,
-            cache_key=gpu_cache_key,
-        )
-        _CURSOR_ROTATION_LAST_BACKEND = "OpenCL GPU"
-        _CURSOR_ROTATION_LAST_ERROR = None
-        return transformed
-    except Exception as exc:
-        _CURSOR_ROTATION_LAST_ERROR = f"{type(exc).__name__}: {exc}"
-
-    source_pixels = np.ascontiguousarray(np.asarray(source, dtype=np.uint8))
-    transformed = _affine_transform_rgb_reflect(source_pixels, inverse)
-    result = Image.fromarray(transformed, mode="RGB")
-    result = apply_screen_shape(result, screen_shape)
-    _CURSOR_ROTATION_LAST_BACKEND = "CPU fallback"
-    return result
+        return source.copy()
+    transformed = _affine_transform_rgb_reflect(
+        np.ascontiguousarray(np.asarray(source, dtype=np.uint8)), inverse
+    )
+    return Image.fromarray(transformed, mode="RGB")
 
 
 def _apply_screen_effect_cpu(image, effect="None"): 
@@ -4346,6 +4706,28 @@ def _apply_screen_effect_cpu_array(frame, effect):
     )
 
 
+_OPENCL_GRAYSCALE_LAST_BACKEND = "CPU"
+_OPENCL_GRAYSCALE_LAST_ERROR = None
+
+
+def _apply_grayscale_with_opencl_or_cpu(frames):
+    """Prefer OpenCL for the final grayscale conversion, with exact CPU fallback."""
+    global _OPENCL_GRAYSCALE_LAST_BACKEND, _OPENCL_GRAYSCALE_LAST_ERROR
+    if not GRAYSCALE_MODE_ENABLED:
+        _OPENCL_GRAYSCALE_LAST_BACKEND = "None"
+        return np.asarray(frames, dtype=np.uint8).copy()
+    try:
+        renderer = get_opencl_renderer()
+        result = renderer.grayscale_rgb_batch(frames, GRAYSCALE_COLOR_DEPTH)
+        _OPENCL_GRAYSCALE_LAST_BACKEND = "OpenCL GPU"
+        _OPENCL_GRAYSCALE_LAST_ERROR = None
+        return np.ascontiguousarray(result, dtype=np.uint8)
+    except Exception as exc:
+        _OPENCL_GRAYSCALE_LAST_BACKEND = "CPU fallback"
+        _OPENCL_GRAYSCALE_LAST_ERROR = f"{type(exc).__name__}: {exc}"
+        return apply_grayscale_to_rgb_array(frames)
+
+
 def apply_screen_effect_to_rgb_batch(frames, effect="None"):
     """Apply an effect to an N×H×W×3 batch, using OpenCL for CRT effects when available.
 
@@ -4365,13 +4747,15 @@ def apply_screen_effect_to_rgb_batch(frames, effect="None"):
         raise ValueError(f"Unsupported screen effect: {selected!r}")
     if selected == "None":
         _OPENCL_CRT_LAST_BACKEND = "None"
-        return array.copy()
+        result = array.copy()
+        return _apply_grayscale_with_opencl_or_cpu(result) if GRAYSCALE_MODE_ENABLED else result
     if selected in CRT_SCREEN_EFFECTS and _OPENCL_CRT_LAST_ERROR is None:
         try:
             renderer = get_opencl_renderer()
             result = renderer.apply_crt_effect_batch(array, selected)
             _OPENCL_CRT_LAST_BACKEND = "OpenCL GPU"
-            return np.ascontiguousarray(result, dtype=np.uint8)
+            result = np.ascontiguousarray(result, dtype=np.uint8)
+            return _apply_grayscale_with_opencl_or_cpu(result) if GRAYSCALE_MODE_ENABLED else result
         except Exception as exc:
             _OPENCL_CRT_LAST_ERROR = (
                 f"{type(exc).__name__}: {exc}"
@@ -4380,9 +4764,10 @@ def apply_screen_effect_to_rgb_batch(frames, effect="None"):
         _OPENCL_CRT_LAST_BACKEND = "CPU fallback"
     else:
         _OPENCL_CRT_LAST_BACKEND = "CPU"
-    return np.stack(
+    result = np.stack(
         [_apply_screen_effect_cpu_array(frame, selected) for frame in array], axis=0
     )
+    return _apply_grayscale_with_opencl_or_cpu(result) if GRAYSCALE_MODE_ENABLED else result
 
 
 def apply_screen_effect(image, effect="None"):
@@ -4390,11 +4775,9 @@ def apply_screen_effect(image, effect="None"):
     selected = str(effect or "None")
     if selected not in SCREEN_EFFECT_OPTIONS:
         raise ValueError(f"Unsupported screen effect: {selected!r}")
-    if selected in CRT_SCREEN_EFFECTS:
-        frame = np.asarray(image.convert("RGB"), dtype=np.uint8)
-        result = apply_screen_effect_to_rgb_batch(frame, selected)[0]
-        return Image.fromarray(result, mode="RGB")
-    return _apply_screen_effect_cpu(image, selected)
+    frame = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    result = apply_screen_effect_to_rgb_batch(frame, selected)[0]
+    return Image.fromarray(result, mode="RGB")
 
 
 def apply_screen_effect_to_rgb_array(frame, effect="None"):
@@ -4988,6 +5371,7 @@ def encode_random_h264_video(
     random_generator=DEFAULT_RANDOM_GENERATOR,
     random_seed=None,
     screen_shape="Default",
+    random_pixel_width=False,
 ):
     """Create an H.264 or H.265 MP4 using PCG64DXSM for every random frame."""
     screen_shape = normalize_screen_shape(screen_shape)
@@ -5031,15 +5415,20 @@ def encode_random_h264_video(
             gpu_fallback_reason = str(exc)
 
     total_frames = fps * duration_seconds
-    if selected_backend == "GPU" and float(rotation_degrees) <= 0.0:
-        # PCG64DXSM creates source frames on the CPU. Without rotation there
-        # is no OpenCL work to accelerate, so report
-        # the actual CPU path rather than claiming that the GPU rendered it.
+    gpu_pixel_expansion = (
+        not bool(bilinear) and (pixel_size > 1 or bool(random_pixel_width))
+    )
+    gpu_grayscale = bool(GRAYSCALE_MODE_ENABLED)
+    if (selected_backend == "GPU" and float(rotation_degrees) <= 0.0
+            and screen_shape == "Default" and not gpu_pixel_expansion
+            and not gpu_grayscale):
+        # PCG64DXSM source generation is CPU-based. Keep the truthful CPU path
+        # when no GPU post-processing operation has been requested.
         selected_backend = "CPU"
         renderer = None
         gpu_fallback_reason = (
-            "PCG64DXSM frame generation is CPU-based; OpenCL is used for "
-            "rotation only, and no rotation was requested."
+            "PCG64DXSM frame generation is CPU-based; no OpenCL pixel "
+            "expansion, grayscale, masking, or rotation work was requested."
         )
     rng = create_random_generator(random_generator, random_seed)
     palette = (
@@ -5098,14 +5487,36 @@ def encode_random_h264_video(
                 if cancel_control is not None:
                     cancel_control.check()
                 batch_count = min(batch_size, total_frames - first_frame)
-                frames = np.stack([
-                    generate_pixelated_frame(
-                        width, height, depth, pixel_size=pixel_size,
-                        rng=rng, palette=palette, bilinear=bilinear,
+                if gpu_pixel_expansion and hasattr(renderer, "expand_rgb_grid_batch"):
+                    grids = []
+                    width_maps = [] if random_pixel_width else None
+                    for _ in range(batch_count):
+                        grid = generate_pixel_grid(
+                            width, height, depth, pixel_size=pixel_size,
+                            rng=rng, palette=palette,
+                        )
+                        grids.append(grid)
+                        if random_pixel_width:
+                            width_maps.append(rng.integers(
+                                1, 5, size=grid.shape[:2], dtype=np.uint8
+                            ))
+                    frames = renderer.expand_rgb_grid_batch(
+                        np.stack(grids, axis=0), width, height,
+                        pixel_size=pixel_size,
+                        width_choices=(np.stack(width_maps, axis=0)
+                                       if width_maps is not None else None),
                     )
-                    for _ in range(batch_count)
-                ], axis=0)
-                if hasattr(renderer, "rotate_rgb_batch"):
+                else:
+                    frames = np.stack([
+                        _generate_pixelated_frame_with_width_mode(
+                            width, height, depth, pixel_size=pixel_size,
+                            rng=rng, palette=palette, bilinear=bilinear,
+                            random_pixel_width=random_pixel_width,
+                        )
+                        for _ in range(batch_count)
+                    ], axis=0)
+                if hasattr(renderer, "rotate_rgb_batch") and (
+                        rotation_degrees > 0 or screen_shape != "Default"):
                     if rotation_degrees > 0 or screen_shape != "Default":
                         # The OpenCL rotation kernel samples the source mask and
                         # image together, so the silhouette rotates synchronously.
@@ -5152,7 +5563,7 @@ def encode_random_h264_video(
                     ], axis=0)
                 if cancel_control is not None:
                     cancel_control.check()
-                if screen_effect != "None":
+                if screen_effect != "None" or GRAYSCALE_MODE_ENABLED:
                     frames = apply_screen_effect_to_rgb_batch(frames, screen_effect)
                 _write_all_to_pipe(process.stdin, np.ascontiguousarray(frames).tobytes())
                 if progress_callback:
@@ -5167,9 +5578,10 @@ def encode_random_h264_video(
                         cancel_control.check()
                     batch_count = min(batch_size, total_frames - first_frame)
                     frames = np.stack([
-                        generate_pixelated_frame(
+                        _generate_pixelated_frame_with_width_mode(
                             width, height, depth, pixel_size=pixel_size,
                             rng=rng, palette=palette, bilinear=bilinear,
+                            random_pixel_width=random_pixel_width,
                         )
                         for _ in range(batch_count)
                     ], axis=0)
@@ -5187,7 +5599,7 @@ def encode_random_h264_video(
                             )
                             for offset, frame in enumerate(frames)
                         ], axis=0)
-                    if screen_effect != "None":
+                    if screen_effect != "None" or GRAYSCALE_MODE_ENABLED:
                         frames = apply_screen_effect_to_rgb_batch(frames, screen_effect)
                     if cancel_control is not None:
                         cancel_control.check()
@@ -5203,9 +5615,10 @@ def encode_random_h264_video(
                         cancel_control.check()
                     batch_count = min(batch_size, total_frames - first_frame)
                     frames = np.stack([
-                        generate_pixelated_frame(
+                        _generate_pixelated_frame_with_width_mode(
                             width, height, depth, pixel_size=pixel_size,
                             rng=rng, palette=palette, bilinear=bilinear,
+                            random_pixel_width=random_pixel_width,
                         )
                         for _ in range(batch_count)
                     ], axis=0)
@@ -5215,15 +5628,45 @@ def encode_random_h264_video(
                     _write_all_to_pipe(process.stdin, np.ascontiguousarray(frames).tobytes())
                     if progress_callback:
                         progress_callback(first_frame + batch_count)
+            elif gpu_pixel_expansion and selected_backend == "GPU" and hasattr(renderer, "expand_rgb_grid_batch"):
+                batch_size = _opencl_video_batch_size(width, height)
+                for first_frame in range(0, total_frames, batch_size):
+                    if cancel_control is not None:
+                        cancel_control.check()
+                    batch_count = min(batch_size, total_frames - first_frame)
+                    grids = []
+                    width_maps = [] if random_pixel_width else None
+                    for _ in range(batch_count):
+                        grid = generate_pixel_grid(
+                            width, height, depth, pixel_size=pixel_size,
+                            rng=rng, palette=palette,
+                        )
+                        grids.append(grid)
+                        if random_pixel_width:
+                            width_maps.append(rng.integers(
+                                1, 5, size=grid.shape[:2], dtype=np.uint8
+                            ))
+                    frames = renderer.expand_rgb_grid_batch(
+                        np.stack(grids, axis=0), width, height,
+                        pixel_size=pixel_size,
+                        width_choices=(np.stack(width_maps, axis=0)
+                                       if width_maps is not None else None),
+                    )
+                    if screen_effect != "None" or GRAYSCALE_MODE_ENABLED:
+                        frames = apply_screen_effect_to_rgb_batch(frames, screen_effect)
+                    _write_all_to_pipe(process.stdin, np.ascontiguousarray(frames).tobytes())
+                    if progress_callback:
+                        progress_callback(first_frame + batch_count)
             else:
                 for frame_number in range(1, total_frames + 1):
                     if cancel_control is not None:
                         cancel_control.check()
-                    frame = generate_pixelated_frame(
+                    frame = _generate_pixelated_frame_with_width_mode(
                         width, height, depth, pixel_size=pixel_size,
                         rng=rng, palette=palette, bilinear=bilinear,
+                        random_pixel_width=random_pixel_width,
                     )
-                    if screen_effect != "None":
+                    if screen_effect != "None" or GRAYSCALE_MODE_ENABLED:
                         frame = apply_screen_effect_to_rgb_array(frame, screen_effect)
                     frame_bytes = np.ascontiguousarray(frame).tobytes()
                     if cancel_control is not None:
@@ -5252,6 +5695,13 @@ def encode_random_h264_video(
             "frames": total_frames, "backend": selected_backend,
             "device": opencl_device_label(renderer.device) if renderer else None,
             "fallback_reason": gpu_fallback_reason,
+            "frame_generation_backend": "CPU (PCG64DXSM)",
+            "pixel_processing_backend": (
+                "OpenCL GPU" if selected_backend == "GPU" and gpu_pixel_expansion
+                else "OpenCL GPU" if selected_backend == "GPU" and gpu_grayscale
+                else "OpenCL GPU" if selected_backend == "GPU" and rotation_degrees > 0
+                else "CPU"
+            ),
             "encoder": encoder_info["encoder"],
             "encoder_label": encoder_info["label"],
             "encoder_fallback_reason": encoder_info["fallback_reason"],
@@ -5962,6 +6412,7 @@ def encode_random_gif(
     rotation_direction="Clockwise",
     fps=GIF_DEFAULT_FPS,
     screen_shape="Default",
+    random_pixel_width=False,
 ):
     """Export a GIF whose frame stream comes from PCG64DXSM."""
     screen_shape = normalize_screen_shape(screen_shape)
@@ -6019,10 +6470,11 @@ def encode_random_gif(
         for batch_start in range(0, total_frames, palette_batch_size):
             batch_seeds = frame_seeds[batch_start:batch_start + palette_batch_size]
             raw_frames = np.stack([
-                generate_pixelated_frame(
+                _generate_pixelated_frame_with_width_mode(
                     gif_width, gif_height, depth, pixel_size=pixel_size,
                     rng=create_random_generator(random_generator, int(seed)),
                     palette=palette, bilinear=bilinear,
+                    random_pixel_width=random_pixel_width,
                 )
                 for seed in batch_seeds
             ], axis=0)
@@ -6043,10 +6495,11 @@ def encode_random_gif(
                 palette_samples.paste(thumbnail, (0, frame_index * sample_height))
     else:
         for frame_index, seed in enumerate(frame_seeds):
-            frame = generate_pixelated_frame(
+            frame = _generate_pixelated_frame_with_width_mode(
                 gif_width, gif_height, depth, pixel_size=pixel_size,
                 rng=create_random_generator(random_generator, int(seed)),
                 palette=palette, bilinear=bilinear,
+                random_pixel_width=random_pixel_width,
             )
             frame_image = Image.fromarray(np.ascontiguousarray(frame), mode="RGB")
             frame_image = apply_screen_shape(
@@ -6076,10 +6529,11 @@ def encode_random_gif(
             for batch_start in range(0, total_frames, export_batch_size):
                 batch_seeds = frame_seeds[batch_start:batch_start + export_batch_size]
                 raw_frames = np.stack([
-                    generate_pixelated_frame(
+                    _generate_pixelated_frame_with_width_mode(
                         gif_width, gif_height, depth, pixel_size=pixel_size,
                         rng=create_random_generator(random_generator, int(seed)),
                         palette=palette, bilinear=bilinear,
+                        random_pixel_width=random_pixel_width,
                     )
                     for seed in batch_seeds
                 ], axis=0)
@@ -6101,10 +6555,11 @@ def encode_random_gif(
                         progress_callback(batch_start + offset + 1)
         else:
             for frame_index, seed in enumerate(frame_seeds):
-                frame = generate_pixelated_frame(
+                frame = _generate_pixelated_frame_with_width_mode(
                     gif_width, gif_height, depth, pixel_size=pixel_size,
                     rng=create_random_generator(random_generator, int(seed)),
                     palette=palette, bilinear=bilinear,
+                    random_pixel_width=random_pixel_width,
                 )
                 frame_image = Image.fromarray(np.ascontiguousarray(frame), mode="RGB")
                 frame_image = apply_screen_shape(
@@ -6414,12 +6869,18 @@ class RandomPixelGenerator:
         self.theme_style.theme_use(self.current_theme)
         self._native_theme_menus = []
         self._window_geometry_initialized = False
+        self._fixed_window_width = None
+        self._fixed_window_height = None
         self._position_save_after_id = None
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.bind("<Configure>", self._on_window_configure, add="+")
         self._create_menu()
         self.image = None
         self.base_image = None
+        # Cache the processed, unrotated preview source. Cursor rotation changes
+        # only the affine transform, so random-width pixels/effects are not rebuilt
+        # on every mouse-motion event.
+        self._pixelated_preview_cache = None
         self.preview_photo = None
         self.current_depth = None
         self.current_color_count = None
@@ -6453,6 +6914,8 @@ class RandomPixelGenerator:
         self.screen_shape_var = tk.StringVar(value="Default")
         self.applied_screen_shape = "Default"
         self.pixel_size_var = tk.IntVar(value=1)
+        self.random_pixel_width_var = tk.BooleanVar(value=False)
+        self.grayscale_var = tk.BooleanVar(value=False)
         self.pixel_size_label_var = tk.StringVar(value="1×1")
         self.fps_index_var = tk.IntVar(value=1)  # 0=30, 1=60, 2=120 FPS
         self.fps_label_var = tk.StringVar(value=f"{VIDEO_DEFAULT_FPS} FPS")
@@ -6530,7 +6993,7 @@ class RandomPixelGenerator:
             resolution=1,
             orient="horizontal",
             showvalue=False,
-            length=750,
+            length=340,
             command=self._on_pixel_size_change,
         )
         self.pixel_size_scale.grid(row=0, column=6, padx=(3, 4), sticky="w")
@@ -6543,6 +7006,20 @@ class RandomPixelGenerator:
         ttk.Label(settings_frame, text="32×32").grid(
             row=0, column=9, padx=(0, 12), sticky="w"
         )
+        self.pixel_width_check = ttk.Checkbutton(
+            settings_frame,
+            text="Pixel width (1–4)",
+            variable=self.random_pixel_width_var,
+            command=self._on_pixel_width_change,
+        )
+        self.pixel_width_check.grid(row=0, column=10, padx=(0, 8), sticky="w")
+        self.grayscale_check = ttk.Checkbutton(
+            settings_frame,
+            text="Grayscale",
+            variable=self.grayscale_var,
+            command=self._on_grayscale_change,
+        )
+        self.grayscale_check.grid(row=0, column=11, padx=(0, 8), sticky="w")
 
         # Keep the generation/export actions together. The Fractal type and
         # renderer/codec/effects controls continue on the same row, immediately
@@ -6582,11 +7059,13 @@ class RandomPixelGenerator:
         self.gif_button.pack(side="left", padx=(0, 9))
         self.cancel_video_button.pack_forget()
 
-        # Continue the action row immediately after Export GIF with the
-        # Fractal type and Screen effects controls. Renderer and Video codec
-        # live in the expandable Animation & Export Settings panel below.
-        fractal_controls_frame = ttk.Frame(primary_actions_frame)
-        fractal_controls_frame.pack(side="left", padx=(0, 4), pady=0)
+        # Put the fractal and screen-effect controls on a second row below
+        # the export buttons. Renderer and Video codec live in the expandable
+        # Animation & Export Settings panel below. Keeping every control
+        # beside the export buttons made the requested window width grow beyond
+        # the screen on large output resolutions.
+        fractal_controls_frame = ttk.Frame(actions_frame)
+        fractal_controls_frame.pack(side="top", fill="x", padx=(0, 4), pady=(5, 0))
 
         ttk.Label(fractal_controls_frame, text="Fractal type:").pack(side="left", padx=(0, 4))
         self.fractal_type_combo = ttk.Combobox(
@@ -7485,25 +7964,12 @@ class RandomPixelGenerator:
         ratios = self._preview_coordinates(event.x, event.y)
         if ratios is None:
             return "break"
-        try:
-            rotation_source = apply_screen_effect(
-                pixelate_image(
-                    self.base_image,
-                    int(self.pixel_size_var.get()),
-                    bilinear=bool(self.bilinear_var.get()),
-                ),
-                self.applied_screen_effect,
-            )
-        except Exception:
-            rotation_source = None
         self._cursor_rotation_drag = {
             "start_x": int(event.x),
             "pivot_x": float(ratios[0]),
             "pivot_y": float(ratios[1]),
             "base_operations": tuple(getattr(self, "_cursor_rotation_operations", ())),
             "angle": 0,
-            "rotation_source": rotation_source,
-            "gpu_source_cache_key": object(),
         }
         try:
             self.canvas.configure(cursor="crosshair")
@@ -7524,10 +7990,8 @@ class RandomPixelGenerator:
             self._refresh_image_preview()
             if angle:
                 direction = "clockwise" if angle > 0 else "counterclockwise"
-                backend = _CURSOR_ROTATION_LAST_BACKEND
-                backend_note = f" via {backend}" if backend != "Not used" else ""
                 self.status_var.set(
-                    f"Cursor rotation: {abs(angle)}° {direction}{backend_note}. "
+                    f"Cursor rotation: {abs(angle)}° {direction}. "
                     "The screen mask remains fixed."
                 )
         return "break"
@@ -7552,12 +8016,10 @@ class RandomPixelGenerator:
                 (drag["angle"], drag["pivot_x"], drag["pivot_y"])
             )
             self._refresh_image_preview()
-            backend = _CURSOR_ROTATION_LAST_BACKEND
-            backend_note = f" using {backend}" if backend not in ("Not used", "No rotation") else ""
             self.status_var.set(
                 f"Image rotated {abs(drag['angle'])}° "
                 f"{'clockwise' if drag['angle'] > 0 else 'counterclockwise'} "
-                f"around the cursor{backend_note}. Screen shape was not rotated."
+                "around the cursor. Screen shape was not rotated."
             )
         elif drag:
             self._refresh_image_preview()
@@ -7688,6 +8150,11 @@ class RandomPixelGenerator:
 
     def _on_depth_change(self, _event=None):
         """Regenerate immediately when the user selects a different color depth."""
+        global GRAYSCALE_COLOR_DEPTH
+        try:
+            GRAYSCALE_COLOR_DEPTH = int(self.depth_var.get())
+        except (TypeError, ValueError):
+            GRAYSCALE_COLOR_DEPTH = 1
         if (self.is_generating or self.is_exporting_video or self.is_exporting_gif
                 or self.is_batch_generating or self.is_exporting_animation):
             return
@@ -7749,30 +8216,87 @@ class RandomPixelGenerator:
     def _refresh_image_preview(self):
         if self.base_image is not None and not self.is_generating:
             try:
-                drag = getattr(self, "_cursor_rotation_drag", None)
-                if drag is not None and drag.get("rotation_source") is not None:
-                    # Pixelation/effect processing is unchanged while the user
-                    # drags. Reusing this source avoids repeating CPU work and
-                    # permits a single source upload to the GPU per drag.
-                    effected = drag["rotation_source"]
+                random_width_enabled = (
+                    getattr(self, "current_image_type", None) == "random"
+                    and bool(self.random_pixel_width_var.get())
+                    if hasattr(self, "random_pixel_width_var")
+                    else False
+                )
+                random_width_seed = getattr(self, "_pixel_width_seed", None)
+                cache_key = (
+                    id(self.base_image),
+                    int(self.pixel_size_var.get()),
+                    bool(self.bilinear_var.get()),
+                    random_width_enabled,
+                    random_width_seed,
+                    self.applied_screen_effect,
+                    bool(self.grayscale_var.get()) if hasattr(self, "grayscale_var") else False,
+                )
+                cached = getattr(self, "_pixelated_preview_cache", None)
+                if cached is not None and cached[0] == cache_key:
+                    effected = cached[1]
                 else:
-                    pixelated = pixelate_image(
-                        self.base_image,
-                        int(self.pixel_size_var.get()),
-                        bilinear=bool(self.bilinear_var.get()),
-                    )
+                    pixel_size = int(self.pixel_size_var.get())
+                    bilinear = bool(self.bilinear_var.get())
+                    needs_pixel_processing = pixel_size > 1 or random_width_enabled
+                    if needs_pixel_processing and not bilinear:
+                        try:
+                            # Pixel doubling and variable-width expansion are
+                            # independent OpenCL post-processing stages, just like
+                            # the existing GPU CRT and cursor-rotation paths.
+                            renderer = get_opencl_renderer()
+                            pixelated = renderer.pixelate_rgb(
+                                self.base_image,
+                                pixel_size=pixel_size,
+                                random_pixel_width=random_width_enabled,
+                                random_width_seed=random_width_seed,
+                            )
+                            self._pixel_doubling_backend = "OpenCL GPU"
+                        except Exception as gpu_exc:
+                            pixelated = pixelate_image(
+                                self.base_image, pixel_size,
+                                bilinear=bilinear,
+                                random_pixel_width=random_width_enabled,
+                                random_width_seed=random_width_seed,
+                            )
+                            self._pixel_doubling_backend = "CPU fallback"
+                            self._pixel_doubling_gpu_error = (
+                                f"{type(gpu_exc).__name__}: {gpu_exc}"
+                            )
+                    else:
+                        pixelated = pixelate_image(
+                            self.base_image, pixel_size,
+                            bilinear=bilinear,
+                            random_pixel_width=random_width_enabled,
+                            random_width_seed=random_width_seed,
+                        )
+                        self._pixel_doubling_backend = "CPU" if bilinear else "None"
                     effected = apply_screen_effect(pixelated, self.applied_screen_effect)
-
-                operations = self._active_cursor_rotation_operations()
-                screen_shape = getattr(self, "applied_screen_shape", "Default")
-                if operations:
-                    rotated = apply_cursor_rotation_operations(
-                        effected, operations, screen_shape=screen_shape,
-                        gpu_cache_key=(drag.get("gpu_source_cache_key") if drag else None),
-                    )
-                    self.image = rotated
+                    self._pixelated_preview_cache = (cache_key, effected)
+                rotation_operations = self._active_cursor_rotation_operations()
+                inverse_rotation = _cursor_rotation_inverse_matrix(
+                    rotation_operations, *effected.size
+                ) if rotation_operations else None
+                if inverse_rotation is None:
+                    rotated = effected.copy()
                 else:
-                    self.image = apply_screen_shape(effected, screen_shape)
+                    try:
+                        renderer = get_opencl_renderer()
+                        rotated = renderer.rotate_cursor_rgb(effected, inverse_rotation)
+                        self._cursor_rotation_backend = "OpenCL GPU"
+                    except Exception as gpu_exc:
+                        rotated = apply_cursor_rotation_operations(
+                            effected, rotation_operations
+                        )
+                        self._cursor_rotation_backend = "CPU fallback"
+                        self._cursor_rotation_gpu_error = (
+                            f"{type(gpu_exc).__name__}: {gpu_exc}"
+                        )
+                # Apply the shape after rotating the picture: the mask is a fixed
+                # screen aperture and must not follow the right-drag rotation.
+                self.image = apply_screen_shape(
+                    rotated, getattr(self, "applied_screen_shape", "Default")
+                )
                 self.show_preview()
                 self._update_image_status()
                 self.save_button.configure(state="normal")
@@ -7802,6 +8326,18 @@ class RandomPixelGenerator:
             label += " (black/white source)"
         elif self.current_depth == 24:
             label += " (true color RGB)"
+        if (getattr(self, "_pixel_doubling_backend", None)
+                and (pixel_size > 1 or (
+                    self.current_image_type == "random"
+                    and hasattr(self, "random_pixel_width_var")
+                    and bool(self.random_pixel_width_var.get())
+                ))):
+            label += f" | Pixel processing: {self._pixel_doubling_backend}"
+        if (hasattr(self, "grayscale_var") and bool(self.grayscale_var.get())):
+            label += f" | Grayscale: {_OPENCL_GRAYSCALE_LAST_BACKEND}"
+        if (getattr(self, "_cursor_rotation_backend", None)
+                and self._active_cursor_rotation_operations()):
+            label += f" | Cursor rotation: {self._cursor_rotation_backend}"
         if self.current_image_type == "fractal":
             palette_name = (self.current_fractal_view_state or {}).get("palette_name", "Random")
             label += f" | Palette: {palette_name}"
@@ -7873,11 +8409,12 @@ class RandomPixelGenerator:
         )
 
     def resize_window_to_image(self, image_width, image_height):
-        """Fit the app to the selected image while respecting detected screen bounds.
+        """Keep a compact fixed-width UI and fit its height to the screen.
 
-        The selected image's true output resolution is preserved. If it exceeds
-        the desktop work area, only the main window and on-screen preview are
-        constrained; PNG and video exports still use the full selected size.
+        The selected image's true output resolution is preserved. Output
+        resolution never expands the control panel horizontally; only the
+        on-screen preview is fitted to the available window area. PNG, GIF and
+        video exports still use the full selected dimensions.
         """
         self.root.update_idletasks()
         work_area = detect_screen_work_area(self.root)
@@ -7889,11 +8426,16 @@ class RandomPixelGenerator:
             # still fits on the detected display.
             preferred_position = (self.root.winfo_x(), self.root.winfo_y())
 
+        # Establish the application width from the startup layout, then keep
+        # it fixed for every output resolution. A 4K render changes the image
+        # dimensions, not the width needed by the controls on the right.
         window_width, window_height, x, y = calculate_bounded_window_geometry(
             image_width,
             image_height,
             work_area,
             position=preferred_position,
+            fixed_window_width=self._fixed_window_width,
+            fixed_window_height=self._fixed_window_height,
         )
 
         self.root.geometry(f"{window_width}x{window_height}+{x}+{y}")
@@ -7903,6 +8445,12 @@ class RandomPixelGenerator:
         max_client_height = max(1, work_area[3] - 16 - 52)
         self.root.minsize(min(520, window_width), min(360, window_height))
         self.root.maxsize(max_client_width, max_client_height)
+        if self._fixed_window_width is None:
+            self._fixed_window_width = int(window_width)
+        if self._fixed_window_height is None:
+            # Capture the startup workspace height once. Later resolution
+            # changes must not shrink or enlarge the application vertically.
+            self._fixed_window_height = int(window_height)
         self.detected_screen_work_area = work_area
         self.detected_screen_resolution = (
             int(self.root.winfo_screenwidth()),
@@ -7953,6 +8501,27 @@ class RandomPixelGenerator:
     def _selected_random_settings(self):
         """Return the fixed PCG64DXSM generator and request a fresh seed."""
         return DEFAULT_RANDOM_GENERATOR, None
+
+    def _on_grayscale_change(self):
+        """Toggle a final luminance conversion for previews and all export paths."""
+        global GRAYSCALE_MODE_ENABLED, GRAYSCALE_COLOR_DEPTH
+        GRAYSCALE_MODE_ENABLED = bool(self.grayscale_var.get())
+        try:
+            GRAYSCALE_COLOR_DEPTH = int(self.depth_var.get())
+        except (TypeError, ValueError):
+            GRAYSCALE_COLOR_DEPTH = 1
+        self._pixelated_preview_cache = None
+        if self.base_image is not None and not self.is_generating:
+            self._refresh_image_preview()
+        state = "enabled" if GRAYSCALE_MODE_ENABLED else "disabled"
+        self.status_var.set(f"Grayscale {state} for random images, fractals and exports.")
+
+    def _on_pixel_width_change(self):
+        """Refresh the current random image using the selected width mode."""
+        if getattr(self, "current_image_type", None) == "random":
+            self._refresh_image_preview()
+            state = "enabled (random 1–4 pixel widths)" if self.random_pixel_width_var.get() else "disabled (uniform widths)"
+            self.status_var.set(f"Pixel width {state}.")
 
     def generate_image(self):
         """Generate a random source image using the current controls."""
@@ -8029,6 +8598,9 @@ class RandomPixelGenerator:
                 fractal_view_state, custom_palette_stops, self.active_palette_name,
                 palette_for_depth(self.low_bit_palettes, depth),
                 selected_generator, selected_seed,
+                bool(self.random_pixel_width_var.get())
+                if image_type == "random" and hasattr(self, "random_pixel_width_var")
+                else False,
             ),
             daemon=True,
         ).start()
@@ -8043,6 +8615,7 @@ class RandomPixelGenerator:
         low_bit_palette=None,
         random_generator=DEFAULT_RANDOM_GENERATOR,
         random_seed=None,
+        random_pixel_width=False,
     ):
         try:
             rng = create_random_generator(random_generator, random_seed)
@@ -8179,6 +8752,13 @@ class RandomPixelGenerator:
             self.current_depth = depth
             self.current_color_count = color_count
             self.current_image_type = image_type
+            self._pixel_width_seed = (
+                int.from_bytes(
+                    hashlib.blake2b(np.asarray(self.base_image).tobytes(), digest_size=8).digest(),
+                    "little",
+                )
+                if image_type == "random" else None
+            )
             self._set_pixel_interaction_hint_visible(image_type)
             self.current_render_backend = (
                 render_info.get("backend") if image_type == "fractal" and render_info else None
@@ -8376,6 +8956,7 @@ class RandomPixelGenerator:
                 video_cancel_control, self.applied_screen_effect, export_palette,
                 selected_generator, selected_seed, getattr(self, "applied_screen_shape", "Default"),
             ),
+            kwargs={"random_pixel_width": bool(self.random_pixel_width_var.get()) if hasattr(self, "random_pixel_width_var") else False},
             daemon=True,
         ).start()
 
@@ -8465,6 +9046,7 @@ class RandomPixelGenerator:
                 rotation_degrees, rotation_direction, gif_fps,
                 getattr(self, "applied_screen_shape", "Default"),
             ),
+            kwargs={"random_pixel_width": bool(self.random_pixel_width_var.get()) if hasattr(self, "random_pixel_width_var") else False},
             daemon=True,
         ).start()
 
@@ -8474,6 +9056,7 @@ class RandomPixelGenerator:
         screen_effect="None", random_generator=DEFAULT_RANDOM_GENERATOR,
         random_seed=None, rotation_degrees=0, rotation_direction="Clockwise",
         gif_fps=GIF_DEFAULT_FPS, screen_shape="Default",
+        random_pixel_width=False,
     ):
         try:
             gif_fps = normalize_gif_fps(gif_fps)
@@ -8496,6 +9079,7 @@ class RandomPixelGenerator:
                 rotation_direction=rotation_direction,
                 fps=gif_fps,
                 screen_shape=screen_shape,
+                random_pixel_width=random_pixel_width,
             )
             self.gif_queue.put(("success", output_path))
         except Exception as exc:
@@ -8569,6 +9153,7 @@ class RandomPixelGenerator:
         random_generator=DEFAULT_RANDOM_GENERATOR,
         random_seed=None,
         screen_shape="Default",
+        random_pixel_width=False,
     ):
         try:
             if cancel_control is not None:
@@ -8600,6 +9185,7 @@ class RandomPixelGenerator:
                     random_generator=random_generator,
                     random_seed=random_seed,
                     screen_shape=screen_shape,
+                    random_pixel_width=random_pixel_width,
                 )
             else:
                 video_info = encode_rotating_image_h264_video(
@@ -8653,7 +9239,10 @@ class RandomPixelGenerator:
                     fallback_reason = info.get("fallback_reason")
                     encoder_fallback = info.get("encoder_fallback_reason")
                     if info.get("backend") == "GPU":
-                        renderer_label = f"OpenCL GPU: {info.get('device') or 'GPU'}"
+                        renderer_label = (
+                            f"OpenCL GPU post-processing: {info.get('device') or 'GPU'}; "
+                            "PCG64DXSM frame generation: CPU"
+                        )
                     elif fallback_reason:
                         renderer_label = "CPU renderer (Automatic OpenCL fallback)"
                     else:
@@ -9980,6 +10569,8 @@ class RandomPixelGenerator:
         self.resolution_combo.configure(state="disabled" if busy else "readonly")
         self.pixel_size_scale.configure(state="disabled" if busy else "normal")
         self.depth_combo.configure(state="disabled" if busy else "readonly")
+        if hasattr(self, "grayscale_check"):
+            self.grayscale_check.configure(state="disabled" if busy else "normal")
         self.effect_combo.configure(state="disabled" if busy else "readonly")
         self.apply_effect_button.configure(state="disabled" if busy else "normal")
         if hasattr(self, "screen_shape_combo"):
