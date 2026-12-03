@@ -436,6 +436,13 @@ GIF_FPS_OPTIONS = (25, 50)
 GIF_DEFAULT_FPS = 25
 PROJECT_URL = "https://github.com/KastriotH/pixel-generator"
 
+# Independent probability distributions for variable pixel dimensions. Values
+# are integer percentages for pixel lengths 1, 2, 3 and 4, respectively.
+DEFAULT_PIXEL_WIDTH_PROBABILITIES = (25, 25, 25, 25)
+DEFAULT_PIXEL_HEIGHT_PROBABILITIES = (25, 25, 25, 25)
+_PIXEL_WIDTH_PROBABILITIES = DEFAULT_PIXEL_WIDTH_PROBABILITIES
+_PIXEL_HEIGHT_PROBABILITIES = DEFAULT_PIXEL_HEIGHT_PROBABILITIES
+
 # ttkbootstrap 2.2.x provides 15 curated theme families in light/dark pairs.
 # Keep the family catalog explicit so the menu always exposes exactly 30 themes.
 THEME_FAMILIES = (
@@ -596,6 +603,134 @@ def get_window_position_path():
             "XDG_CONFIG_HOME", os.path.join(os.path.expanduser("~"), ".config")
         )
     return os.path.join(base_dir, "RandomPixelGenerator", "window_position.json")
+
+
+def get_pixel_length_probabilities_path():
+    """Return the per-user JSON file for independent pixel width/height probabilities."""
+    return os.path.join(
+        os.path.dirname(get_window_position_path()), "pixel_length_probabilities.json"
+    )
+
+
+def normalize_pixel_probability_distribution(values):
+    """Validate and normalize four non-negative percentages to integer sum 100."""
+    if not isinstance(values, (tuple, list, np.ndarray)) or len(values) != 4:
+        raise ValueError("A pixel probability distribution must contain four values.")
+    numeric = []
+    for value in values:
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Pixel probabilities must be numeric.") from exc
+        if not math.isfinite(number) or number < 0:
+            raise ValueError("Pixel probabilities must be finite and non-negative.")
+        numeric.append(number)
+    total = sum(numeric)
+    if total <= 0:
+        raise ValueError("At least one pixel probability must be greater than zero.")
+    scaled = [value * 100.0 / total for value in numeric]
+    result = [int(math.floor(value)) for value in scaled]
+    remainder = 100 - sum(result)
+    order = sorted(
+        range(4), key=lambda index: (scaled[index] - result[index], -index),
+        reverse=True,
+    )
+    for index in order[:remainder]:
+        result[index] += 1
+    return tuple(result)
+
+
+def rebalance_pixel_probability_distribution(values, changed_index, new_value):
+    """Keep one chosen percentage and redistribute the rest proportionally."""
+    current = normalize_pixel_probability_distribution(values)
+    changed_index = int(changed_index)
+    if changed_index not in range(4):
+        raise ValueError("Pixel probability index must be between 0 and 3.")
+    selected = max(0, min(100, int(round(float(new_value)))))
+    remaining = 100 - selected
+    other_indices = [index for index in range(4) if index != changed_index]
+    weights = [current[index] for index in other_indices]
+    weight_total = sum(weights)
+    if weight_total == 0:
+        weights = [1, 1, 1]
+        weight_total = 3
+    raw = [remaining * weight / weight_total for weight in weights]
+    allocated = [int(math.floor(value)) for value in raw]
+    leftovers = remaining - sum(allocated)
+    order = sorted(
+        range(3), key=lambda index: (raw[index] - allocated[index], -index),
+        reverse=True,
+    )
+    for index in order[:leftovers]:
+        allocated[index] += 1
+    result = [0, 0, 0, 0]
+    result[changed_index] = selected
+    for index, value in zip(other_indices, allocated):
+        result[index] = value
+    return tuple(result)
+
+
+def set_pixel_length_probabilities(width=None, height=None):
+    """Set one or both independent 1–4 pixel probability distributions."""
+    global _PIXEL_WIDTH_PROBABILITIES, _PIXEL_HEIGHT_PROBABILITIES
+    if width is not None:
+        _PIXEL_WIDTH_PROBABILITIES = normalize_pixel_probability_distribution(width)
+    if height is not None:
+        _PIXEL_HEIGHT_PROBABILITIES = normalize_pixel_probability_distribution(height)
+    return _PIXEL_WIDTH_PROBABILITIES, _PIXEL_HEIGHT_PROBABILITIES
+
+
+def get_pixel_length_probabilities():
+    """Return the current (width, height) probability distributions."""
+    return _PIXEL_WIDTH_PROBABILITIES, _PIXEL_HEIGHT_PROBABILITIES
+
+
+def load_pixel_length_probabilities(path=None):
+    """Load saved distributions; use equal 25% defaults for missing/bad files."""
+    path = path or get_pixel_length_probabilities_path()
+    try:
+        with open(path, "r", encoding="utf-8") as stream:
+            settings = json.load(stream)
+        width = normalize_pixel_probability_distribution(
+            settings.get("width", DEFAULT_PIXEL_WIDTH_PROBABILITIES)
+        )
+        height = normalize_pixel_probability_distribution(
+            settings.get("height", DEFAULT_PIXEL_HEIGHT_PROBABILITIES)
+        )
+        return width, height
+    except (OSError, ValueError, TypeError, AttributeError):
+        return DEFAULT_PIXEL_WIDTH_PROBABILITIES, DEFAULT_PIXEL_HEIGHT_PROBABILITIES
+
+
+def save_pixel_length_probabilities(width, height, path=None):
+    """Persist the independent width and height probabilities atomically."""
+    path = path or get_pixel_length_probabilities_path()
+    width = normalize_pixel_probability_distribution(width)
+    height = normalize_pixel_probability_distribution(height)
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    temporary_path = path + ".tmp"
+    try:
+        with open(temporary_path, "w", encoding="utf-8") as stream:
+            json.dump({"width": width, "height": height}, stream, indent=2)
+        os.replace(temporary_path, path)
+    finally:
+        try:
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
+        except OSError:
+            pass
+
+
+def sample_pixel_length_choices(rng, size, probabilities):
+    """Fast vectorized weighted sampling of pixel-run lengths 1, 2, 3 or 4."""
+    distribution = np.asarray(
+        normalize_pixel_probability_distribution(probabilities), dtype=np.float64
+    ) / 100.0
+    cumulative = np.cumsum(distribution)
+    samples = rng.random(size=size)
+    choices = np.searchsorted(cumulative, samples, side="right") + 1
+    return np.ascontiguousarray(choices, dtype=np.uint8)
 
 
 def get_export_sequence_path():
@@ -1739,15 +1874,36 @@ __kernel void pg_build_pixel_width_map(
     }
 }
 
+__kernel void pg_build_pixel_height_map(
+    __global const uchar *height_choices,
+    __global int *y_map,
+    const int grid_width,
+    const int grid_height)
+{
+    const int x = (int)get_global_id(0);
+    if (x >= grid_width) return;
+    int y = 0;
+    while (y < grid_height) {
+        const int run_height = max(1, (int)height_choices[y * grid_width + x]);
+        const int end_y = min(grid_height, y + run_height);
+        for (int yy = y; yy < end_y; ++yy)
+            y_map[x * grid_height + yy] = y;
+        y = end_y;
+    }
+}
+
 __kernel void pg_pixelate_rgb(
     __global const uchar *input_pixels,
     __global uchar *output_pixels,
     __global const int *x_map,
+    __global const int *y_map,
     const int width,
     const int height,
     const int pixel_size,
     const int grid_width,
-    const int random_width_enabled)
+    const int grid_height,
+    const int random_width_enabled,
+    const int random_height_enabled)
 {
     const int x = (int)get_global_id(0);
     const int y = (int)get_global_id(1);
@@ -1755,10 +1911,12 @@ __kernel void pg_pixelate_rgb(
 
     const int grid_x = min(grid_width - 1, x / pixel_size);
     const int grid_y = y / pixel_size;
+    const int source_grid_y = random_height_enabled
+        ? y_map[grid_x * grid_height + grid_y] : grid_y;
     const int source_grid_x = random_width_enabled
-        ? x_map[grid_y * grid_width + grid_x] : grid_x;
+        ? x_map[source_grid_y * grid_width + grid_x] : grid_x;
     const int source_x = min(width - 1, source_grid_x * pixel_size);
-    const int source_y = min(height - 1, grid_y * pixel_size);
+    const int source_y = min(height - 1, source_grid_y * pixel_size);
     const int source_index = (source_y * width + source_x) * 3;
     const int output_index = (y * width + x) * 3;
     output_pixels[output_index] = input_pixels[source_index];
@@ -1787,17 +1945,40 @@ __kernel void pg_build_pixel_width_map_batch(
     }
 }
 
+__kernel void pg_build_pixel_height_map_batch(
+    __global const uchar *height_choices,
+    __global int *y_map,
+    const int grid_width,
+    const int grid_height,
+    const int batch_count)
+{
+    const int x = (int)get_global_id(0);
+    const int frame = (int)get_global_id(1);
+    if (x >= grid_width || frame >= batch_count) return;
+    const int frame_offset = frame * grid_height * grid_width;
+    int y = 0;
+    while (y < grid_height) {
+        const int run_height = max(1, (int)height_choices[frame_offset + y * grid_width + x]);
+        const int end_y = min(grid_height, y + run_height);
+        for (int yy = y; yy < end_y; ++yy)
+            y_map[frame_offset + x * grid_height + yy] = y;
+        y = end_y;
+    }
+}
+
 __kernel void pg_expand_rgb_grid_batch(
     __global const uchar *input_grids,
     __global uchar *output_frames,
     __global const int *x_map,
+    __global const int *y_map,
     const int output_width,
     const int output_height,
     const int pixel_size,
     const int grid_width,
     const int grid_height,
     const int batch_count,
-    const int random_width_enabled)
+    const int random_width_enabled,
+    const int random_height_enabled)
 {
     const int x = (int)get_global_id(0);
     const int y = (int)get_global_id(1);
@@ -1805,10 +1986,13 @@ __kernel void pg_expand_rgb_grid_batch(
     if (x >= output_width || y >= output_height || frame >= batch_count) return;
     const int grid_x = min(grid_width - 1, x / pixel_size);
     const int grid_y = min(grid_height - 1, y / pixel_size);
-    const int row_offset = (frame * grid_height + grid_y) * grid_width;
+    const int source_grid_y = random_height_enabled
+        ? y_map[frame * grid_height * grid_width + grid_x * grid_height + grid_y]
+        : grid_y;
     const int source_grid_x = random_width_enabled
-        ? x_map[row_offset + grid_x] : grid_x;
-    const int source_index = ((frame * grid_height + grid_y) * grid_width
+        ? x_map[(frame * grid_height + source_grid_y) * grid_width + grid_x]
+        : grid_x;
+    const int source_index = ((frame * grid_height + source_grid_y) * grid_width
         + source_grid_x) * 3;
     const int output_index = ((frame * output_height + y) * output_width + x) * 3;
     output_frames[output_index] = input_grids[source_index];
@@ -2025,10 +2209,16 @@ class OpenCLFractalRenderer:
         self._pixel_width_map_kernel = cl.Kernel(
             program, "pg_build_pixel_width_map"
         )
+        self._pixel_height_map_kernel = cl.Kernel(
+            program, "pg_build_pixel_height_map"
+        )
         self._pixelate_rgb_kernel = cl.Kernel(program, "pg_pixelate_rgb")
         self._grayscale_rgb_kernel = cl.Kernel(program, "pg_grayscale_rgb")
         self._pixel_width_map_batch_kernel = cl.Kernel(
             program, "pg_build_pixel_width_map_batch"
+        )
+        self._pixel_height_map_batch_kernel = cl.Kernel(
+            program, "pg_build_pixel_height_map_batch"
         )
         self._expand_rgb_grid_batch_kernel = cl.Kernel(
             program, "pg_expand_rgb_grid_batch"
@@ -2036,9 +2226,10 @@ class OpenCLFractalRenderer:
 
     def pixelate_rgb(
         self, image, pixel_size=1, random_pixel_width=False,
-        random_width_seed=None,
+        random_width_seed=None, random_pixel_height=False,
+        random_height_seed=None,
     ):
-        """Pixel-double an RGB image on OpenCL, optionally varying horizontal widths."""
+        """Pixel-double an RGB image on OpenCL with optional variable run sizes."""
         self._ensure_image_processing_kernels()
         pixel_size = int(pixel_size)
         if not 1 <= pixel_size <= 32:
@@ -2078,8 +2269,8 @@ class OpenCLFractalRenderer:
                 if random_width_seed is not None else create_random_generator()
             )
             width_choices = np.ascontiguousarray(
-                rng.integers(
-                    1, 5, size=(grid_height, grid_width), dtype=np.uint8
+                sample_pixel_length_choices(
+                    rng, (grid_height, grid_width), _PIXEL_WIDTH_PROBABILITIES
                 )
             )
             choices_buffer = cl.Buffer(
@@ -2087,19 +2278,46 @@ class OpenCLFractalRenderer:
                 cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR,
                 hostbuf=width_choices,
             )
-            map_buffer = cl.Buffer(
+            x_map_buffer = cl.Buffer(
                 self.context, cl.mem_flags.READ_WRITE,
                 size=int(grid_width * grid_height * np.dtype(np.int32).itemsize),
             )
             self._pixel_width_map_kernel(
                 self.queue, (grid_height,), None,
-                choices_buffer, map_buffer,
+                choices_buffer, x_map_buffer,
                 np.int32(grid_width), np.int32(grid_height),
             )
         else:
-            # The kernel never dereferences this one-byte placeholder when the
-            # random-width flag is false.
-            map_buffer = cl.Buffer(
+            x_map_buffer = cl.Buffer(
+                self.context, cl.mem_flags.READ_ONLY, size=np.dtype(np.int32).itemsize
+            )
+
+        if random_pixel_height:
+            rng = (
+                np.random.Generator(np.random.PCG64DXSM(int(random_height_seed)))
+                if random_height_seed is not None else create_random_generator()
+            )
+            height_choices = np.ascontiguousarray(
+                sample_pixel_length_choices(
+                    rng, (grid_height, grid_width), _PIXEL_HEIGHT_PROBABILITIES
+                )
+            )
+            height_buffer = cl.Buffer(
+                self.context,
+                cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR,
+                hostbuf=height_choices,
+            )
+            y_map_buffer = cl.Buffer(
+                self.context, cl.mem_flags.READ_WRITE,
+                size=int(grid_width * grid_height * np.dtype(np.int32).itemsize),
+            )
+            self._pixel_height_map_kernel(
+                self.queue, (grid_width,), None,
+                height_buffer, y_map_buffer,
+                np.int32(grid_width), np.int32(grid_height),
+            )
+        else:
+            y_map_buffer = cl.Buffer(
                 self.context, cl.mem_flags.READ_ONLY, size=np.dtype(np.int32).itemsize
             )
 
@@ -2113,9 +2331,11 @@ class OpenCLFractalRenderer:
         self._pixelate_rgb_kernel(
             self.queue, (width, height), None,
             self._pixelate_source_buffer, self._pixelate_output_buffer,
-            map_buffer, np.int32(width), np.int32(height),
-            np.int32(pixel_size), np.int32(grid_width),
+            x_map_buffer, y_map_buffer,
+            np.int32(width), np.int32(height),
+            np.int32(pixel_size), np.int32(grid_width), np.int32(grid_height),
             np.int32(bool(random_pixel_width)),
+            np.int32(bool(random_pixel_height)),
         )
         output = np.empty((height, width, 3), dtype=np.uint8)
         cl.enqueue_copy(
@@ -2125,9 +2345,9 @@ class OpenCLFractalRenderer:
 
     def expand_rgb_grid_batch(
         self, grids, output_width, output_height, pixel_size=1,
-        width_choices=None,
+        width_choices=None, height_choices=None,
     ):
-        """Expand PCG64DXSM-generated low-resolution RGB grids on OpenCL."""
+        """Expand RGB frame grids with optional random horizontal/vertical runs."""
         self._ensure_image_processing_kernels()
         source = np.asarray(grids, dtype=np.uint8)
         if source.ndim != 4 or source.shape[-1] != 3:
@@ -2142,32 +2362,59 @@ class OpenCLFractalRenderer:
         expected_grid_height = (output_height + pixel_size - 1) // pixel_size
         if (grid_width, grid_height) != (expected_grid_width, expected_grid_height):
             raise ValueError("Source grid dimensions do not match output resolution and pixel size.")
+
         random_width_enabled = width_choices is not None
+        random_height_enabled = height_choices is not None
         if random_width_enabled:
-            choices = np.ascontiguousarray(np.asarray(width_choices, dtype=np.uint8))
-            if choices.shape != (batch_count, grid_height, grid_width):
+            width_values = np.ascontiguousarray(np.asarray(width_choices, dtype=np.uint8))
+            if width_values.shape != (batch_count, grid_height, grid_width):
                 raise ValueError("Random-width choices must match the RGB grid batch.")
-            if np.any((choices < 1) | (choices > 4)):
+            if np.any((width_values < 1) | (width_values > 4)):
                 raise ValueError("Random pixel widths must be between 1 and 4.")
-            choice_buffer = cl.Buffer(
+            width_buffer = cl.Buffer(
                 self.context, cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR,
-                hostbuf=choices,
+                hostbuf=width_values,
             )
-            map_buffer = cl.Buffer(
+            x_map_buffer = cl.Buffer(
                 self.context, cl.mem_flags.READ_WRITE,
                 size=int(batch_count * grid_height * grid_width * np.dtype(np.int32).itemsize),
             )
             self._pixel_width_map_batch_kernel(
                 self.queue, (grid_height, batch_count), None,
-                choice_buffer, map_buffer, np.int32(grid_width),
+                width_buffer, x_map_buffer, np.int32(grid_width),
                 np.int32(grid_height), np.int32(batch_count),
             )
         else:
-            # A one-element placeholder is safe because the kernel never reads it.
-            map_buffer = cl.Buffer(
+            x_map_buffer = cl.Buffer(
                 self.context, cl.mem_flags.READ_ONLY,
                 size=np.dtype(np.int32).itemsize,
             )
+
+        if random_height_enabled:
+            height_values = np.ascontiguousarray(np.asarray(height_choices, dtype=np.uint8))
+            if height_values.shape != (batch_count, grid_height, grid_width):
+                raise ValueError("Random-height choices must match the RGB grid batch.")
+            if np.any((height_values < 1) | (height_values > 4)):
+                raise ValueError("Random pixel heights must be between 1 and 4.")
+            height_buffer = cl.Buffer(
+                self.context, cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR,
+                hostbuf=height_values,
+            )
+            y_map_buffer = cl.Buffer(
+                self.context, cl.mem_flags.READ_WRITE,
+                size=int(batch_count * grid_height * grid_width * np.dtype(np.int32).itemsize),
+            )
+            self._pixel_height_map_batch_kernel(
+                self.queue, (grid_width, batch_count), None,
+                height_buffer, y_map_buffer, np.int32(grid_width),
+                np.int32(grid_height), np.int32(batch_count),
+            )
+        else:
+            y_map_buffer = cl.Buffer(
+                self.context, cl.mem_flags.READ_ONLY,
+                size=np.dtype(np.int32).itemsize,
+            )
+
         source_buffer = cl.Buffer(
             self.context, cl.mem_flags.READ_ONLY | cl.mem_flags.COPY_HOST_PTR,
             hostbuf=source,
@@ -2179,10 +2426,11 @@ class OpenCLFractalRenderer:
         )
         self._expand_rgb_grid_batch_kernel(
             self.queue, (output_width, output_height, batch_count), None,
-            source_buffer, output_buffer, map_buffer,
+            source_buffer, output_buffer, x_map_buffer, y_map_buffer,
             np.int32(output_width), np.int32(output_height),
             np.int32(pixel_size), np.int32(grid_width), np.int32(grid_height),
             np.int32(batch_count), np.int32(random_width_enabled),
+            np.int32(random_height_enabled),
         )
         cl.enqueue_copy(self.queue, output, output_buffer, is_blocking=True)
         return output
@@ -3323,8 +3571,65 @@ def apply_random_pixel_width_grid(grid, rng=None):
     height, width = values.shape[:2]
     # Generate choices with the application's PCG64DXSM generator, then let
     # Numba perform the expensive row/run expansion without Python pixel loops.
-    width_choices = rng.integers(1, 5, size=(height, width), dtype=np.uint8)
+    width_choices = sample_pixel_length_choices(
+        rng, (height, width), _PIXEL_WIDTH_PROBABILITIES
+    )
     return _apply_random_pixel_width_kernel(values, width_choices)
+
+
+@njit(parallel=True, nogil=True, cache=False)
+def _apply_random_pixel_height_kernel(values, height_choices):
+    """Expand vertical runs to random heights of 1–4 grid pixels using Numba."""
+    height, width = values.shape[:2]
+    output = np.empty_like(values)
+    if values.ndim == 2:
+        for x in prange(width):
+            y = 0
+            while y < height:
+                end = min(height, y + int(height_choices[y, x]))
+                color = values[y, x]
+                for yy in range(y, end):
+                    output[yy, x] = color
+                y = end
+    else:
+        channels = values.shape[2]
+        for x in prange(width):
+            y = 0
+            while y < height:
+                end = min(height, y + int(height_choices[y, x]))
+                for yy in range(y, end):
+                    for channel in range(channels):
+                        output[yy, x, channel] = values[y, x, channel]
+                y = end
+    return output
+
+
+def apply_random_pixel_height_grid(grid, rng=None):
+    """Expand vertical runs to random heights of 1–4 grid pixels using Numba."""
+    values = np.ascontiguousarray(np.asarray(grid))
+    if values.ndim not in (2, 3):
+        raise ValueError("Pixel-height input must be a 2D or 3D image/grid.")
+    rng = create_random_generator() if rng is None else rng
+    height, width = values.shape[:2]
+    height_choices = sample_pixel_length_choices(
+        rng, (height, width), _PIXEL_HEIGHT_PROBABILITIES
+    )
+    return _apply_random_pixel_height_kernel(values, height_choices)
+
+
+def apply_random_pixel_height_image(image, rng=None):
+    """Apply random vertical heights to a Pillow image, preserving its mode."""
+    if not isinstance(image, Image.Image):
+        raise TypeError("image must be a Pillow image")
+    if image.mode not in ("P", "RGB"):
+        image = image.convert("RGB")
+    result = Image.fromarray(
+        apply_random_pixel_height_grid(np.asarray(image), rng=rng),
+        mode=image.mode,
+    )
+    if image.mode == "P" and image.getpalette() is not None:
+        result.putpalette(image.getpalette())
+    return result
 
 
 def apply_random_pixel_width_image(image, rng=None):
@@ -3381,7 +3686,7 @@ def generate_pixel_grid(width, height, depth, pixel_size=1, rng=None, palette=No
 
 def generate_pixelated_frame(
     width, height, depth, pixel_size=1, rng=None, palette=None, bilinear=False,
-    random_pixel_width=False,
+    random_pixel_width=False, random_pixel_height=False,
 ):
     """Generate one RGB video frame at the selected color depth and scale mode."""
     pixel_size = int(pixel_size)
@@ -3398,15 +3703,21 @@ def generate_pixelated_frame(
 
     if random_pixel_width:
         rgb_grid = apply_random_pixel_width_grid(rgb_grid, rng=rng)
+    if random_pixel_height:
+        rgb_grid = apply_random_pixel_height_grid(rgb_grid, rng=rng)
     return scale_rgb_grid(
         rgb_grid, width, height, pixel_size=pixel_size, bilinear=bilinear
     )
 
 
-def _generate_pixelated_frame_with_width_mode(*args, random_pixel_width=False, **kwargs):
-    """Keep legacy frame-generator adapters compatible when the switch is off."""
+def _generate_pixelated_frame_with_width_mode(
+    *args, random_pixel_width=False, random_pixel_height=False, **kwargs
+):
+    """Preserve the historical adapter while forwarding both run-size modes."""
     if random_pixel_width:
         kwargs["random_pixel_width"] = True
+    if random_pixel_height:
+        kwargs["random_pixel_height"] = True
     return generate_pixelated_frame(*args, **kwargs)
 
 
@@ -4122,9 +4433,9 @@ def pan_random_image(image, dx, dy, depth, rng=None):
 
 def pixelate_image(
     image, pixel_size=1, bilinear=False, random_pixel_width=False,
-    random_width_seed=None,
+    random_width_seed=None, random_pixel_height=False, random_height_seed=None,
 ):
-    """Apply square pixel blocks, optionally smoothing their transitions.
+    """Apply pixel blocks, optional variable run sizes, and bilinear smoothing.
 
     The nearest-neighbour RGB/RGBA/grayscale path uses Pillow's native affine
     sampler and integer nearest-neighbour enlargement. This produces the same
@@ -4136,16 +4447,22 @@ def pixelate_image(
         raise ValueError("Pixel size must be between 1x1 and 32x32.")
     width, height = image.size
 
-    if random_pixel_width:
-        # Work on the sampled pixel grid, not the full-resolution source, so
-        # each random width is multiplied by the current pixel-doubling size.
+    if random_pixel_width or random_pixel_height:
+        # Work on the sampled grid so variable runs scale with pixel doubling.
         source_pixels = np.asarray(image)
         sampled = source_pixels[::pixel_size, ::pixel_size]
-        width_rng = (
-            np.random.Generator(np.random.PCG64DXSM(int(random_width_seed)))
-            if random_width_seed is not None else create_random_generator()
-        )
-        sampled = apply_random_pixel_width_grid(sampled, rng=width_rng)
+        if random_pixel_width:
+            width_rng = (
+                np.random.Generator(np.random.PCG64DXSM(int(random_width_seed)))
+                if random_width_seed is not None else create_random_generator()
+            )
+            sampled = apply_random_pixel_width_grid(sampled, rng=width_rng)
+        if random_pixel_height:
+            height_rng = (
+                np.random.Generator(np.random.PCG64DXSM(int(random_height_seed)))
+                if random_height_seed is not None else create_random_generator()
+            )
+            sampled = apply_random_pixel_height_grid(sampled, rng=height_rng)
         expanded = np.repeat(
             np.repeat(sampled, pixel_size, axis=0), pixel_size, axis=1
         )[:height, :width]
@@ -5372,6 +5689,7 @@ def encode_random_h264_video(
     random_seed=None,
     screen_shape="Default",
     random_pixel_width=False,
+    random_pixel_height=False,
 ):
     """Create an H.264 or H.265 MP4 using PCG64DXSM for every random frame."""
     screen_shape = normalize_screen_shape(screen_shape)
@@ -5416,7 +5734,9 @@ def encode_random_h264_video(
 
     total_frames = fps * duration_seconds
     gpu_pixel_expansion = (
-        not bool(bilinear) and (pixel_size > 1 or bool(random_pixel_width))
+        not bool(bilinear) and (
+            pixel_size > 1 or bool(random_pixel_width) or bool(random_pixel_height)
+        )
     )
     gpu_grayscale = bool(GRAYSCALE_MODE_ENABLED)
     if (selected_backend == "GPU" and float(rotation_degrees) <= 0.0
@@ -5490,6 +5810,7 @@ def encode_random_h264_video(
                 if gpu_pixel_expansion and hasattr(renderer, "expand_rgb_grid_batch"):
                     grids = []
                     width_maps = [] if random_pixel_width else None
+                    height_maps = [] if random_pixel_height else None
                     for _ in range(batch_count):
                         grid = generate_pixel_grid(
                             width, height, depth, pixel_size=pixel_size,
@@ -5497,14 +5818,22 @@ def encode_random_h264_video(
                         )
                         grids.append(grid)
                         if random_pixel_width:
-                            width_maps.append(rng.integers(
-                                1, 5, size=grid.shape[:2], dtype=np.uint8
+                            width_maps.append(sample_pixel_length_choices(
+                                rng, grid.shape[:2], _PIXEL_WIDTH_PROBABILITIES
                             ))
+                        if random_pixel_height:
+                            height_maps.append(sample_pixel_length_choices(
+                                rng, grid.shape[:2], _PIXEL_HEIGHT_PROBABILITIES
+                            ))
+                    expansion_options = {
+                        "width_choices": (np.stack(width_maps, axis=0)
+                                          if width_maps is not None else None),
+                    }
+                    if height_maps is not None:
+                        expansion_options["height_choices"] = np.stack(height_maps, axis=0)
                     frames = renderer.expand_rgb_grid_batch(
                         np.stack(grids, axis=0), width, height,
-                        pixel_size=pixel_size,
-                        width_choices=(np.stack(width_maps, axis=0)
-                                       if width_maps is not None else None),
+                        pixel_size=pixel_size, **expansion_options,
                     )
                 else:
                     frames = np.stack([
@@ -5512,6 +5841,7 @@ def encode_random_h264_video(
                             width, height, depth, pixel_size=pixel_size,
                             rng=rng, palette=palette, bilinear=bilinear,
                             random_pixel_width=random_pixel_width,
+                            random_pixel_height=random_pixel_height,
                         )
                         for _ in range(batch_count)
                     ], axis=0)
@@ -5582,6 +5912,7 @@ def encode_random_h264_video(
                             width, height, depth, pixel_size=pixel_size,
                             rng=rng, palette=palette, bilinear=bilinear,
                             random_pixel_width=random_pixel_width,
+                            random_pixel_height=random_pixel_height,
                         )
                         for _ in range(batch_count)
                     ], axis=0)
@@ -5619,6 +5950,7 @@ def encode_random_h264_video(
                             width, height, depth, pixel_size=pixel_size,
                             rng=rng, palette=palette, bilinear=bilinear,
                             random_pixel_width=random_pixel_width,
+                            random_pixel_height=random_pixel_height,
                         )
                         for _ in range(batch_count)
                     ], axis=0)
@@ -5636,6 +5968,7 @@ def encode_random_h264_video(
                     batch_count = min(batch_size, total_frames - first_frame)
                     grids = []
                     width_maps = [] if random_pixel_width else None
+                    height_maps = [] if random_pixel_height else None
                     for _ in range(batch_count):
                         grid = generate_pixel_grid(
                             width, height, depth, pixel_size=pixel_size,
@@ -5646,11 +5979,19 @@ def encode_random_h264_video(
                             width_maps.append(rng.integers(
                                 1, 5, size=grid.shape[:2], dtype=np.uint8
                             ))
+                        if random_pixel_height:
+                            height_maps.append(rng.integers(
+                                1, 5, size=grid.shape[:2], dtype=np.uint8
+                            ))
+                    expansion_options = {
+                        "width_choices": (np.stack(width_maps, axis=0)
+                                          if width_maps is not None else None),
+                    }
+                    if height_maps is not None:
+                        expansion_options["height_choices"] = np.stack(height_maps, axis=0)
                     frames = renderer.expand_rgb_grid_batch(
                         np.stack(grids, axis=0), width, height,
-                        pixel_size=pixel_size,
-                        width_choices=(np.stack(width_maps, axis=0)
-                                       if width_maps is not None else None),
+                        pixel_size=pixel_size, **expansion_options,
                     )
                     if screen_effect != "None" or GRAYSCALE_MODE_ENABLED:
                         frames = apply_screen_effect_to_rgb_batch(frames, screen_effect)
@@ -5665,6 +6006,7 @@ def encode_random_h264_video(
                         width, height, depth, pixel_size=pixel_size,
                         rng=rng, palette=palette, bilinear=bilinear,
                         random_pixel_width=random_pixel_width,
+                        random_pixel_height=random_pixel_height,
                     )
                     if screen_effect != "None" or GRAYSCALE_MODE_ENABLED:
                         frame = apply_screen_effect_to_rgb_array(frame, screen_effect)
@@ -6413,6 +6755,7 @@ def encode_random_gif(
     fps=GIF_DEFAULT_FPS,
     screen_shape="Default",
     random_pixel_width=False,
+    random_pixel_height=False,
 ):
     """Export a GIF whose frame stream comes from PCG64DXSM."""
     screen_shape = normalize_screen_shape(screen_shape)
@@ -6475,6 +6818,7 @@ def encode_random_gif(
                     rng=create_random_generator(random_generator, int(seed)),
                     palette=palette, bilinear=bilinear,
                     random_pixel_width=random_pixel_width,
+                    random_pixel_height=random_pixel_height,
                 )
                 for seed in batch_seeds
             ], axis=0)
@@ -6500,6 +6844,7 @@ def encode_random_gif(
                 rng=create_random_generator(random_generator, int(seed)),
                 palette=palette, bilinear=bilinear,
                 random_pixel_width=random_pixel_width,
+                random_pixel_height=random_pixel_height,
             )
             frame_image = Image.fromarray(np.ascontiguousarray(frame), mode="RGB")
             frame_image = apply_screen_shape(
@@ -6534,6 +6879,7 @@ def encode_random_gif(
                         rng=create_random_generator(random_generator, int(seed)),
                         palette=palette, bilinear=bilinear,
                         random_pixel_width=random_pixel_width,
+                        random_pixel_height=random_pixel_height,
                     )
                     for seed in batch_seeds
                 ], axis=0)
@@ -6560,6 +6906,7 @@ def encode_random_gif(
                     rng=create_random_generator(random_generator, int(seed)),
                     palette=palette, bilinear=bilinear,
                     random_pixel_width=random_pixel_width,
+                    random_pixel_height=random_pixel_height,
                 )
                 frame_image = Image.fromarray(np.ascontiguousarray(frame), mode="RGB")
                 frame_image = apply_screen_shape(
@@ -6915,6 +7262,17 @@ class RandomPixelGenerator:
         self.applied_screen_shape = "Default"
         self.pixel_size_var = tk.IntVar(value=1)
         self.random_pixel_width_var = tk.BooleanVar(value=False)
+        self.random_pixel_height_var = tk.BooleanVar(value=False)
+        (self.pixel_width_probabilities, self.pixel_height_probabilities) = (
+            load_pixel_length_probabilities()
+        )
+        set_pixel_length_probabilities(
+            width=self.pixel_width_probabilities, height=self.pixel_height_probabilities
+        )
+        self._pixel_probability_dialog = None
+        self._pixel_probability_scales = {"width": [], "height": []}
+        self._pixel_probability_value_labels = {"width": [], "height": []}
+        self._pixel_probability_updating = False
         self.grayscale_var = tk.BooleanVar(value=False)
         self.pixel_size_label_var = tk.StringVar(value="1×1")
         self.fps_index_var = tk.IntVar(value=1)  # 0=30, 1=60, 2=120 FPS
@@ -7006,20 +7364,13 @@ class RandomPixelGenerator:
         ttk.Label(settings_frame, text="32×32").grid(
             row=0, column=9, padx=(0, 12), sticky="w"
         )
-        self.pixel_width_check = ttk.Checkbutton(
-            settings_frame,
-            text="Pixel width (1–4)",
-            variable=self.random_pixel_width_var,
-            command=self._on_pixel_width_change,
-        )
-        self.pixel_width_check.grid(row=0, column=10, padx=(0, 8), sticky="w")
         self.grayscale_check = ttk.Checkbutton(
             settings_frame,
             text="Grayscale",
             variable=self.grayscale_var,
             command=self._on_grayscale_change,
         )
-        self.grayscale_check.grid(row=0, column=11, padx=(0, 8), sticky="w")
+        self.grayscale_check.grid(row=0, column=10, padx=(0, 8), sticky="w")
 
         # Keep the generation/export actions together. The Fractal type and
         # renderer/codec/effects controls continue on the same row, immediately
@@ -7120,6 +7471,30 @@ class RandomPixelGenerator:
             state="disabled",
         )
         self.reset_view_button.pack(side="left", padx=(0, 4))
+
+        # Place the independent random pixel-dimension switches at the end
+        # of the existing processing row so the main settings bar stays
+        # within the window width without reducing the pixel-doubling slider.
+        self.pixel_width_check = ttk.Checkbutton(
+            fractal_controls_frame,
+            text="Pixel width 1–4",
+            variable=self.random_pixel_width_var,
+            command=self._on_pixel_width_change,
+        )
+        self.pixel_width_check.pack(side="left", padx=(2, 1))
+        self.pixel_height_check = ttk.Checkbutton(
+            fractal_controls_frame,
+            text="Pixel height 1–4",
+            variable=self.random_pixel_height_var,
+            command=self._on_pixel_height_change,
+        )
+        self.pixel_height_check.pack(side="left", padx=(1, 0))
+        self.pixel_probability_button = ttk.Button(
+            fractal_controls_frame,
+            text="Probabilities...", width=12,
+            command=self.show_pixel_probability_settings,
+        )
+        self.pixel_probability_button.pack(side="left", padx=(7, 0))
 
         # Explain the special 1x1 random-video limit only when it applies.
         # This is separate from the shared resolution selector so high-resolution
@@ -8223,12 +8598,23 @@ class RandomPixelGenerator:
                     else False
                 )
                 random_width_seed = getattr(self, "_pixel_width_seed", None)
+                random_height_enabled = (
+                    getattr(self, "current_image_type", None) == "random"
+                    and bool(self.random_pixel_height_var.get())
+                    if hasattr(self, "random_pixel_height_var")
+                    else False
+                )
+                random_height_seed = getattr(self, "_pixel_height_seed", None)
                 cache_key = (
                     id(self.base_image),
                     int(self.pixel_size_var.get()),
                     bool(self.bilinear_var.get()),
                     random_width_enabled,
                     random_width_seed,
+                    random_height_enabled,
+                    random_height_seed,
+                    tuple(getattr(self, "pixel_width_probabilities", _PIXEL_WIDTH_PROBABILITIES)),
+                    tuple(getattr(self, "pixel_height_probabilities", _PIXEL_HEIGHT_PROBABILITIES)),
                     self.applied_screen_effect,
                     bool(self.grayscale_var.get()) if hasattr(self, "grayscale_var") else False,
                 )
@@ -8238,11 +8624,13 @@ class RandomPixelGenerator:
                 else:
                     pixel_size = int(self.pixel_size_var.get())
                     bilinear = bool(self.bilinear_var.get())
-                    needs_pixel_processing = pixel_size > 1 or random_width_enabled
+                    needs_pixel_processing = (
+                        pixel_size > 1 or random_width_enabled or random_height_enabled
+                    )
                     if needs_pixel_processing and not bilinear:
                         try:
-                            # Pixel doubling and variable-width expansion are
-                            # independent OpenCL post-processing stages, just like
+                            # Pixel doubling and variable horizontal/vertical
+                            # run expansion are independent OpenCL stages, just like
                             # the existing GPU CRT and cursor-rotation paths.
                             renderer = get_opencl_renderer()
                             pixelated = renderer.pixelate_rgb(
@@ -8250,6 +8638,8 @@ class RandomPixelGenerator:
                                 pixel_size=pixel_size,
                                 random_pixel_width=random_width_enabled,
                                 random_width_seed=random_width_seed,
+                                random_pixel_height=random_height_enabled,
+                                random_height_seed=random_height_seed,
                             )
                             self._pixel_doubling_backend = "OpenCL GPU"
                         except Exception as gpu_exc:
@@ -8258,6 +8648,8 @@ class RandomPixelGenerator:
                                 bilinear=bilinear,
                                 random_pixel_width=random_width_enabled,
                                 random_width_seed=random_width_seed,
+                                random_pixel_height=random_height_enabled,
+                                random_height_seed=random_height_seed,
                             )
                             self._pixel_doubling_backend = "CPU fallback"
                             self._pixel_doubling_gpu_error = (
@@ -8269,6 +8661,8 @@ class RandomPixelGenerator:
                             bilinear=bilinear,
                             random_pixel_width=random_width_enabled,
                             random_width_seed=random_width_seed,
+                            random_pixel_height=random_height_enabled,
+                            random_height_seed=random_height_seed,
                         )
                         self._pixel_doubling_backend = "CPU" if bilinear else "None"
                     effected = apply_screen_effect(pixelated, self.applied_screen_effect)
@@ -8326,11 +8720,21 @@ class RandomPixelGenerator:
             label += " (black/white source)"
         elif self.current_depth == 24:
             label += " (true color RGB)"
+        if self.current_image_type == "random":
+            active_run_modes = []
+            if hasattr(self, "random_pixel_width_var") and bool(self.random_pixel_width_var.get()):
+                active_run_modes.append("random width 1–4")
+            if hasattr(self, "random_pixel_height_var") and bool(self.random_pixel_height_var.get()):
+                active_run_modes.append("random height 1–4")
+            if active_run_modes:
+                label += " | " + " + ".join(active_run_modes)
         if (getattr(self, "_pixel_doubling_backend", None)
                 and (pixel_size > 1 or (
                     self.current_image_type == "random"
-                    and hasattr(self, "random_pixel_width_var")
-                    and bool(self.random_pixel_width_var.get())
+                    and (
+                        (hasattr(self, "random_pixel_width_var") and bool(self.random_pixel_width_var.get()))
+                        or (hasattr(self, "random_pixel_height_var") and bool(self.random_pixel_height_var.get()))
+                    )
                 ))):
             label += f" | Pixel processing: {self._pixel_doubling_backend}"
         if (hasattr(self, "grayscale_var") and bool(self.grayscale_var.get())):
@@ -8496,6 +8900,12 @@ class RandomPixelGenerator:
                 pass
             self._position_save_after_id = None
         self._save_window_position()
+        try:
+            save_pixel_length_probabilities(
+                self.pixel_width_probabilities, self.pixel_height_probabilities
+            )
+        except (AttributeError, OSError, ValueError):
+            pass
         self.root.destroy()
 
     def _selected_random_settings(self):
@@ -8516,12 +8926,180 @@ class RandomPixelGenerator:
         state = "enabled" if GRAYSCALE_MODE_ENABLED else "disabled"
         self.status_var.set(f"Grayscale {state} for random images, fractals and exports.")
 
+    def show_pixel_probability_settings(self):
+        """Open independent weighted-probability controls for pixel width and height."""
+        existing = getattr(self, "_pixel_probability_dialog", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.deiconify()
+                    existing.lift()
+                    existing.focus_force()
+                    return
+            except tk.TclError:
+                pass
+
+        dialog = tk.Toplevel(self.root)
+        self._pixel_probability_dialog = dialog
+        dialog.title("Pixel Width & Height Probabilities")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.columnconfigure(0, weight=1)
+        dialog.columnconfigure(1, weight=1)
+
+        ttk.Label(
+            dialog,
+            text=(
+                "Set the chance of each 1–4 pixel run. Changing one value "
+                "automatically redistributes the other three so each group "
+                "always totals 100%."
+            ),
+            justify="left", wraplength=540,
+        ).grid(row=0, column=0, columnspan=2, padx=12, pady=(12, 8), sticky="w")
+
+        self._pixel_probability_scales = {"width": [], "height": []}
+        self._pixel_probability_value_labels = {"width": [], "height": []}
+        for column, (dimension, title, values) in enumerate((
+            ("width", "Pixel width", list(self.pixel_width_probabilities)),
+            ("height", "Pixel height", list(self.pixel_height_probabilities)),
+        )):
+            group = ttk.LabelFrame(dialog, text=title, padding=(8, 6))
+            group.grid(row=1, column=column, padx=(12 if column == 0 else 6, 6 if column == 0 else 12),
+                       pady=4, sticky="nsew")
+            group.columnconfigure(1, weight=1)
+            for index, probability in enumerate(values):
+                ttk.Label(group, text=f"{index + 1} pixel", width=8).grid(
+                    row=index, column=0, padx=(0, 3), pady=4, sticky="w"
+                )
+                scale = tk.Scale(
+                    group, from_=0, to=100, resolution=1, orient="horizontal",
+                    showvalue=False, length=165, highlightthickness=0, bd=0,
+                    command=lambda value, d=dimension, i=index:
+                        self._on_pixel_probability_scale(d, i, value),
+                )
+                scale.grid(row=index, column=1, padx=2, pady=1, sticky="ew")
+                scale.set(probability)
+                value_label = ttk.Label(group, text=f"{probability}%", width=5, anchor="e")
+                value_label.grid(row=index, column=2, padx=(4, 0), sticky="e")
+                self._pixel_probability_scales[dimension].append(scale)
+                self._pixel_probability_value_labels[dimension].append(value_label)
+
+        self._pixel_probability_updating = False
+        self._refresh_pixel_probability_dialog_values()
+
+        footer = ttk.Frame(dialog)
+        footer.grid(row=2, column=0, columnspan=2, padx=12, pady=(8, 12), sticky="ew")
+        self.pixel_probability_summary_var = tk.StringVar(
+            value="Width total: 100%    Height total: 100%"
+        )
+        ttk.Label(footer, textvariable=self.pixel_probability_summary_var).pack(side="left")
+        ttk.Button(footer, text="Reset to 25% each", command=self._reset_pixel_probabilities).pack(
+            side="right", padx=(6, 0)
+        )
+        ttk.Button(footer, text="Close", command=dialog.destroy).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.bind("<Destroy>", self._on_pixel_probability_dialog_destroy, add="+")
+        dialog.update_idletasks()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - dialog.winfo_width()) // 2)
+        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - dialog.winfo_height()) // 2)
+        dialog.geometry(f"+{x}+{y}")
+        dialog.grab_set()
+
+    def _on_pixel_probability_dialog_destroy(self, event=None):
+        if event is not None and event.widget is not self._pixel_probability_dialog:
+            return
+        self._pixel_probability_dialog = None
+        self._pixel_probability_scales = {"width": [], "height": []}
+        self._pixel_probability_value_labels = {"width": [], "height": []}
+
+    def _refresh_pixel_probability_dialog_values(self):
+        """Refresh all slider positions and percentage labels without recursion."""
+        self._pixel_probability_updating = True
+        try:
+            for dimension, values in ((
+                "width", self.pixel_width_probabilities,
+            ), ("height", self.pixel_height_probabilities)):
+                for index, value in enumerate(values):
+                    if index < len(self._pixel_probability_scales[dimension]):
+                        self._pixel_probability_scales[dimension][index].set(value)
+                        self._pixel_probability_value_labels[dimension][index].configure(
+                            text=f"{value}%"
+                        )
+            summary = (
+                f"Width total: {sum(self.pixel_width_probabilities)}%    "
+                f"Height total: {sum(self.pixel_height_probabilities)}%"
+            )
+            if hasattr(self, "pixel_probability_summary_var"):
+                self.pixel_probability_summary_var.set(summary)
+        finally:
+            self._pixel_probability_updating = False
+
+    def _on_pixel_probability_scale(self, dimension, index, value):
+        """Rebalance a distribution when one of its probability sliders moves."""
+        if self._pixel_probability_updating:
+            return
+        if dimension == "width":
+            current = self.pixel_width_probabilities
+        elif dimension == "height":
+            current = self.pixel_height_probabilities
+        else:
+            return
+        updated = rebalance_pixel_probability_distribution(current, index, value)
+        if dimension == "width":
+            self.pixel_width_probabilities = updated
+        else:
+            self.pixel_height_probabilities = updated
+        set_pixel_length_probabilities(
+            width=self.pixel_width_probabilities, height=self.pixel_height_probabilities
+        )
+        self._refresh_pixel_probability_dialog_values()
+        try:
+            save_pixel_length_probabilities(
+                self.pixel_width_probabilities, self.pixel_height_probabilities
+            )
+        except OSError as exc:
+            self.status_var.set(f"Could not save pixel probabilities: {exc}")
+        if getattr(self, "current_image_type", None) == "random" and self.base_image is not None:
+            self._pixelated_preview_cache = None
+            self._refresh_image_preview()
+        self.status_var.set(
+            "Pixel probabilities updated — "
+            f"width {self.pixel_width_probabilities}; "
+            f"height {self.pixel_height_probabilities}."
+        )
+
+    def _reset_pixel_probabilities(self):
+        """Restore equal probabilities for all four horizontal and vertical lengths."""
+        self.pixel_width_probabilities = DEFAULT_PIXEL_WIDTH_PROBABILITIES
+        self.pixel_height_probabilities = DEFAULT_PIXEL_HEIGHT_PROBABILITIES
+        set_pixel_length_probabilities(
+            width=self.pixel_width_probabilities, height=self.pixel_height_probabilities
+        )
+        self._refresh_pixel_probability_dialog_values()
+        try:
+            save_pixel_length_probabilities(
+                self.pixel_width_probabilities, self.pixel_height_probabilities
+            )
+        except OSError as exc:
+            self.status_var.set(f"Could not save pixel probabilities: {exc}")
+        if getattr(self, "current_image_type", None) == "random" and self.base_image is not None:
+            self._pixelated_preview_cache = None
+            self._refresh_image_preview()
+        self.status_var.set("Pixel probabilities reset to 25% each for width and height.")
+
     def _on_pixel_width_change(self):
         """Refresh the current random image using the selected width mode."""
         if getattr(self, "current_image_type", None) == "random":
             self._refresh_image_preview()
             state = "enabled (random 1–4 pixel widths)" if self.random_pixel_width_var.get() else "disabled (uniform widths)"
             self.status_var.set(f"Pixel width {state}.")
+
+    def _on_pixel_height_change(self):
+        """Refresh the current random image using the selected height mode."""
+        if getattr(self, "current_image_type", None) == "random":
+            self._refresh_image_preview()
+            state = "enabled (random 1–4 pixel heights)" if self.random_pixel_height_var.get() else "disabled (uniform heights)"
+            self.status_var.set(f"Pixel height {state}.")
 
     def generate_image(self):
         """Generate a random source image using the current controls."""
@@ -8752,9 +9330,17 @@ class RandomPixelGenerator:
             self.current_depth = depth
             self.current_color_count = color_count
             self.current_image_type = image_type
+            image_seed_bytes = np.asarray(self.base_image).tobytes()
             self._pixel_width_seed = (
                 int.from_bytes(
-                    hashlib.blake2b(np.asarray(self.base_image).tobytes(), digest_size=8).digest(),
+                    hashlib.blake2b(image_seed_bytes, digest_size=8).digest(),
+                    "little",
+                )
+                if image_type == "random" else None
+            )
+            self._pixel_height_seed = (
+                int.from_bytes(
+                    hashlib.blake2b(image_seed_bytes, digest_size=8, person=b"pg-px-height").digest(),
                     "little",
                 )
                 if image_type == "random" else None
@@ -8956,7 +9542,10 @@ class RandomPixelGenerator:
                 video_cancel_control, self.applied_screen_effect, export_palette,
                 selected_generator, selected_seed, getattr(self, "applied_screen_shape", "Default"),
             ),
-            kwargs={"random_pixel_width": bool(self.random_pixel_width_var.get()) if hasattr(self, "random_pixel_width_var") else False},
+            kwargs={
+                "random_pixel_width": bool(self.random_pixel_width_var.get()) if hasattr(self, "random_pixel_width_var") else False,
+                "random_pixel_height": bool(self.random_pixel_height_var.get()) if hasattr(self, "random_pixel_height_var") else False,
+            },
             daemon=True,
         ).start()
 
@@ -9046,7 +9635,10 @@ class RandomPixelGenerator:
                 rotation_degrees, rotation_direction, gif_fps,
                 getattr(self, "applied_screen_shape", "Default"),
             ),
-            kwargs={"random_pixel_width": bool(self.random_pixel_width_var.get()) if hasattr(self, "random_pixel_width_var") else False},
+            kwargs={
+                "random_pixel_width": bool(self.random_pixel_width_var.get()) if hasattr(self, "random_pixel_width_var") else False,
+                "random_pixel_height": bool(self.random_pixel_height_var.get()) if hasattr(self, "random_pixel_height_var") else False,
+            },
             daemon=True,
         ).start()
 
@@ -9056,7 +9648,7 @@ class RandomPixelGenerator:
         screen_effect="None", random_generator=DEFAULT_RANDOM_GENERATOR,
         random_seed=None, rotation_degrees=0, rotation_direction="Clockwise",
         gif_fps=GIF_DEFAULT_FPS, screen_shape="Default",
-        random_pixel_width=False,
+        random_pixel_width=False, random_pixel_height=False,
     ):
         try:
             gif_fps = normalize_gif_fps(gif_fps)
@@ -9080,6 +9672,7 @@ class RandomPixelGenerator:
                 fps=gif_fps,
                 screen_shape=screen_shape,
                 random_pixel_width=random_pixel_width,
+                random_pixel_height=random_pixel_height,
             )
             self.gif_queue.put(("success", output_path))
         except Exception as exc:
@@ -9154,6 +9747,7 @@ class RandomPixelGenerator:
         random_seed=None,
         screen_shape="Default",
         random_pixel_width=False,
+        random_pixel_height=False,
     ):
         try:
             if cancel_control is not None:
@@ -9186,6 +9780,7 @@ class RandomPixelGenerator:
                     random_seed=random_seed,
                     screen_shape=screen_shape,
                     random_pixel_width=random_pixel_width,
+                    random_pixel_height=random_pixel_height,
                 )
             else:
                 video_info = encode_rotating_image_h264_video(
@@ -10571,6 +11166,12 @@ class RandomPixelGenerator:
         self.depth_combo.configure(state="disabled" if busy else "readonly")
         if hasattr(self, "grayscale_check"):
             self.grayscale_check.configure(state="disabled" if busy else "normal")
+        for control_name in (
+            "pixel_width_check", "pixel_height_check", "pixel_probability_button"
+        ):
+            control = getattr(self, control_name, None)
+            if control is not None:
+                control.configure(state="disabled" if busy else "normal")
         self.effect_combo.configure(state="disabled" if busy else "readonly")
         self.apply_effect_button.configure(state="disabled" if busy else "normal")
         if hasattr(self, "screen_shape_combo"):

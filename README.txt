@@ -39,6 +39,10 @@ Features
 - Fast NumPy-based random pixel generation
 - Pixel doubling slider: square pixel blocks from 1×1 to 32×32 for still images and video
 - Moving the pixel doubling slider updates the image preview immediately; no regeneration button is needed
+- Optional Pixel width (1–4) and Pixel height (1–4) switches independently vary horizontal and vertical pixel-run sizes for Random Pixel output; both can be enabled together
+- Pixel probabilities dialog provides four independent percentage controls for width and four for height; each distribution always totals exactly 100%, and changing one percentage automatically redistributes the remaining three proportionally
+- Width and height probability distributions are independent, default to 25% per length, include a Reset to 25% each action, and are saved between application launches
+- Weighted pixel-length probabilities are used consistently by preview, PNG, animated GIF and MP4 processing on CPU and OpenCL; fractal generation is unaffected
 - Screen effect dropdown includes blur, sharpen, posterize, grayscale, sepia, invert, edge detection, emboss, high contrast, vignette and vintage effects
 - Apply Effect refreshes the current preview; Save PNG and all video/GIF export paths use the applied effect
 - Screen Shape dropdown offers Default, Circle, Ellipse, Star, Kite, Triangle, Square, Hexagon, Pentagon, Octagon, Rhombus, Trapezium, Rectangle, Parallelogram, Semi-circle, Heart and Crescent; each non-default shape masks the outside area to black with antialiased edges and preserves natural proportions
@@ -642,3 +646,25 @@ kernel that rotates the image, avoiding a separate GPU/CPU round trip.
 ### Fractal Animation Studio zoom
 
 - The Zoom factor selector includes **0**, meaning no zoom: the current fractal viewport stays fixed for the animation. Rotation and all other animation settings continue to work. Existing positive zoom choices keep their prior behavior.
+
+
+Random pixel height option (2026-12-03)
+--------------------------------------
+- Added an independent Pixel height (1–4) switch alongside Pixel width (1–4).
+- Random vertical runs use sizes of 1, 2, 3 or 4 sampled pixels and preserve the selected pixel-doubling scale.
+- Width and height modes can be enabled independently or together.
+- The preview, PNG, animated GIF and MP4 paths use the same setting.
+- CPU processing uses a parallel Numba kernel; OpenCL has matching single-image and batched video expansion kernels.
+- Fractal rendering is unchanged.
+- Regression coverage: test_random_pixel_height.py, test_opencl_image_processing.py and test_opencl_video_export.py.
+
+
+Random pixel width/height probability controls (2026-12-03)
+---------------------------------------------------------
+- Added a Pixel probabilities dialog with four adjustable percentages for Pixel width and four separate percentages for Pixel height.
+- Each group represents the chance of selecting 1, 2, 3 or 4 pixels, respectively.
+- Editing one percentage keeps that value and proportionally redistributes the other three, always maintaining an exact 100% total for that dimension.
+- Width and height distributions are fully independent; the defaults are 25% for each of the four lengths.
+- Added Reset to 25% each and persistent per-user settings.
+- CPU/Numba and OpenCL preview and export paths use weighted sampling for Random Pixel output, including PNG, GIF and MP4.
+- Regression coverage: test_pixel_length_probabilities.py, test_random_pixel_width.py, test_random_pixel_height.py and test_opencl_image_processing.py.
