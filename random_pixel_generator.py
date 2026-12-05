@@ -24,6 +24,28 @@ import numpy as np
 from numba import njit, prange
 from PIL import GifImagePlugin, Image, ImageColor, ImageDraw, ImageEnhance, ImageFilter, ImageOps, ImageTk
 from random_generators import DEFAULT_RANDOM_GENERATOR, create_random_generator
+from voxel3d import (
+    MAX_RENDERED_VOXELS,
+    VOXEL_OBJECT_SHAPES,
+    VOXEL_PIXEL_SHAPES,
+    VOXEL_SIZE_OPTIONS,
+    OBJECT_BOUNDARY_FRACTION,
+    DEFAULT_VOXEL_PREFERENCES,
+    generate_voxel_scene,
+    recolor_voxel_scene,
+    render_voxel_scene,
+    maximum_zoom_for_scene,
+    load_voxel_preferences,
+    save_voxel_preferences,
+    normalize_voxel_preferences,
+    warm_up_cube_rasterizer,
+    classify_rotation_axis,
+    rotation_matrix,
+    axis_rotation_matrix,
+    apply_world_axis_rotation,
+    orientation_matrix_to_euler,
+    view_orientation_matrix,
+)
 
 try:
     import pyopencl as cl
@@ -296,7 +318,12 @@ RANDOM_1X1_VIDEO_MAX_HEIGHT = 1080
 def default_export_filename(source_type, extension, sequence_number=None):
     """Return the concise export filename, optionally with a sequence suffix."""
     normalized_source = str(source_type or "random").strip().lower()
-    stem = "random fractal" if normalized_source in {"fractal", "fractal_animation", "fractal_animation_studio"} else "random pixel"
+    if normalized_source in {"fractal", "fractal_animation", "fractal_animation_studio"}:
+        stem = "random fractal"
+    elif normalized_source in {"3d", "voxel3d", "3d_pixel"}:
+        stem = "random 3d pixel"
+    else:
+        stem = "random pixel"
     suffix = str(extension or "").strip()
     if suffix and not suffix.startswith("."):
         suffix = "." + suffix
@@ -1173,7 +1200,7 @@ def get_color_depth_preferences_path():
     )
 
 
-DEFAULT_COLOR_DEPTH_PREFERENCES = {"random": 1, "fractal": 24}
+DEFAULT_COLOR_DEPTH_PREFERENCES = {"random": 1, "fractal": 24, "3d": 24}
 
 
 def normalize_color_depth_preferences(values):
@@ -1230,6 +1257,7 @@ def get_workspace_visual_preferences_path():
 DEFAULT_WORKSPACE_VISUAL_PREFERENCES = {
     "random": {"grayscale": False, "pixel_doubling": 1},
     "fractal": {"grayscale": False, "pixel_doubling": 1},
+    "3d": {"grayscale": False, "pixel_doubling": 1},
 }
 
 
@@ -5260,12 +5288,15 @@ def _apply_grayscale_with_opencl_or_cpu(frames):
         return apply_grayscale_to_rgb_array(frames)
 
 
-def apply_screen_effect_to_rgb_batch(frames, effect="None"):
+def apply_screen_effect_to_rgb_batch(frames, effect="None", apply_grayscale=None):
     """Apply an effect to an N×H×W×3 batch, using OpenCL for CRT effects when available.
 
     The main Renderer preference controls image/fractal generation. CRT shaders use
     the available OpenCL GPU independently, even when CPU is the selected renderer.
     CPU processing remains a compatible fallback on systems without OpenCL.
+    ``apply_grayscale=None`` preserves the legacy global grayscale behavior; callers
+    with already-quantized source colors can pass False to avoid another workspace's
+    global grayscale state leaking into this post-processing pass.
     """
     global _OPENCL_CRT_LAST_ERROR, _OPENCL_CRT_LAST_BACKEND
     array = np.asarray(frames, dtype=np.uint8)
@@ -5277,17 +5308,18 @@ def apply_screen_effect_to_rgb_batch(frames, effect="None"):
     selected = str(effect or "None")
     if selected not in SCREEN_EFFECT_OPTIONS:
         raise ValueError(f"Unsupported screen effect: {selected!r}")
+    use_grayscale = GRAYSCALE_MODE_ENABLED if apply_grayscale is None else bool(apply_grayscale)
     if selected == "None":
         _OPENCL_CRT_LAST_BACKEND = "None"
         result = array.copy()
-        return _apply_grayscale_with_opencl_or_cpu(result) if GRAYSCALE_MODE_ENABLED else result
+        return _apply_grayscale_with_opencl_or_cpu(result) if use_grayscale else result
     if selected in CRT_SCREEN_EFFECTS and _OPENCL_CRT_LAST_ERROR is None:
         try:
             renderer = get_opencl_renderer()
             result = renderer.apply_crt_effect_batch(array, selected)
             _OPENCL_CRT_LAST_BACKEND = "OpenCL GPU"
             result = np.ascontiguousarray(result, dtype=np.uint8)
-            return _apply_grayscale_with_opencl_or_cpu(result) if GRAYSCALE_MODE_ENABLED else result
+            return _apply_grayscale_with_opencl_or_cpu(result) if use_grayscale else result
         except Exception as exc:
             _OPENCL_CRT_LAST_ERROR = (
                 f"{type(exc).__name__}: {exc}"
@@ -5299,17 +5331,343 @@ def apply_screen_effect_to_rgb_batch(frames, effect="None"):
     result = np.stack(
         [_apply_screen_effect_cpu_array(frame, selected) for frame in array], axis=0
     )
-    return _apply_grayscale_with_opencl_or_cpu(result) if GRAYSCALE_MODE_ENABLED else result
+    return _apply_grayscale_with_opencl_or_cpu(result) if use_grayscale else result
 
 
-def apply_screen_effect(image, effect="None"):
+def apply_screen_effect(image, effect="None", apply_grayscale=None):
     """Apply a screen effect; CRT shaders prefer OpenCL and fall back to CPU."""
     selected = str(effect or "None")
     if selected not in SCREEN_EFFECT_OPTIONS:
         raise ValueError(f"Unsupported screen effect: {selected!r}")
     frame = np.asarray(image.convert("RGB"), dtype=np.uint8)
-    result = apply_screen_effect_to_rgb_batch(frame, selected)[0]
+    result = apply_screen_effect_to_rgb_batch(
+        frame, selected, apply_grayscale=apply_grayscale
+    )[0]
     return Image.fromarray(result, mode="RGB")
+
+
+def apply_voxel_appearance(image, screen_effect="None", screen_shape="Default"):
+    """Apply 2D appearance controls to an RGBA voxel render without losing alpha.
+
+    Screen effects operate on the RGB channels, while the selected silhouette is
+    multiplied into the voxel renderer's existing alpha channel. The transparent
+    field around the 3D object therefore remains transparent for PNG export.
+    """
+    source = image.convert("RGBA")
+    rgba = np.asarray(source, dtype=np.uint8).copy()
+    selected_effect = str(screen_effect or "None")
+    if selected_effect not in SCREEN_EFFECT_OPTIONS:
+        raise ValueError(f"Unsupported screen effect: {selected_effect!r}")
+    if selected_effect != "None":
+        effected = apply_screen_effect(
+            Image.fromarray(rgba[:, :, :3], mode="RGB"), selected_effect,
+            apply_grayscale=False,
+        )
+        rgba[:, :, :3] = np.asarray(effected, dtype=np.uint8)
+
+    selected_shape = normalize_screen_shape(screen_shape)
+    if selected_shape != "Default":
+        mask = _screen_shape_alpha_mask(
+            rgba.shape[1], rgba.shape[0], selected_shape
+        )
+        alpha = rgba[:, :, 3].astype(np.uint16)
+        rgba[:, :, 3] = ((alpha * mask.astype(np.uint16) + 127) // 255).astype(np.uint8)
+
+    return Image.fromarray(rgba, mode="RGBA")
+
+
+def composite_voxel_png_on_black(image):
+    """Return an opaque RGB image with transparent voxel pixels on pure black.
+
+    The live 3D preview remains RGBA/transparent so it can be shown over the
+    application's dark canvas. PNG export is intentionally different: a fully
+    opaque black background avoids viewers replacing transparent areas with a
+    white or gray checkerboard. Partially transparent voxel edges are
+    alpha-composited against black to avoid halos.
+    """
+    rgba = image.convert("RGBA")
+    black = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
+    black.alpha_composite(rgba)
+    return black.convert("RGB")
+
+
+def encode_voxel_rotation_video(
+    output_path,
+    scene,
+    view_state,
+    duration_seconds=VIDEO_DEFAULT_SECONDS,
+    fps=VIDEO_DEFAULT_FPS,
+    bitrate_kbps=VIDEO_DEFAULT_BITRATE_KBPS,
+    rotation_degrees=0,
+    rotation_direction="Clockwise",
+    voxel_backend="Automatic",
+    encoder_mode="Automatic",
+    video_codec=VIDEO_DEFAULT_CODEC,
+    cancel_control=None,
+    screen_effect="None",
+    screen_shape="Default",
+    progress_callback=None,
+    rotation_x_degrees=0,
+    rotation_z_degrees=0,
+):
+    """Generate and render a fresh random 3D voxel scene for every MP4 frame.
+
+    The encoder produces exactly ``duration_seconds * fps`` individually
+    generated frames. Each frame receives new voxel positions and colors
+    inside the same invisible object boundary, using the selected voxel shape,
+    size, color depth, grayscale mode and custom low-bit palette. The camera
+    orientation is preserved; independent X, Y and Z rotation amounts are
+    progressive additional effects and all default to zero. A shared direction
+    selector controls the sign of all enabled axes. Frames are generated/rendered one at a time and streamed
+    to FFmpeg, avoiding a large in-memory frame stack. Transparent pixels are
+    composited over black, matching the 3D PNG export convention.
+
+    The requested FPS is the encoded playback rate. Rendering may take longer
+    than real time for large resolutions or voxel budgets; the resulting file
+    still contains exactly duration × FPS distinct generated scenes.
+    """
+    if cancel_control is not None:
+        cancel_control.check()
+    if not isinstance(scene, dict):
+        raise ValueError("Generate a 3D voxel object before exporting a video.")
+    try:
+        width, height = (int(value) for value in scene["output_size"])
+        duration_seconds = int(duration_seconds)
+        fps = int(fps)
+        rotation_degrees = float(rotation_degrees)  # Y-axis compatibility name
+        rotation_x_degrees = float(rotation_x_degrees)
+        rotation_z_degrees = float(rotation_z_degrees)
+        bitrate_kbps = int(bitrate_kbps)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise ValueError("The 3D scene or video settings are invalid.") from None
+    if not VIDEO_MIN_SECONDS <= duration_seconds <= VIDEO_MAX_SECONDS:
+        raise ValueError("Video duration must be between 1 and 60 seconds.")
+    if fps not in VIDEO_FPS_OPTIONS:
+        raise ValueError("Frame rate must be 30, 60 or 120 FPS.")
+    if not -360.0 <= rotation_degrees <= 360.0:
+        raise ValueError("Object Y rotation must be between -360 and 360 degrees.")
+    if not -360.0 <= rotation_x_degrees <= 360.0:
+        raise ValueError("Object X rotation must be between -360 and 360 degrees.")
+    if not -360.0 <= rotation_z_degrees <= 360.0:
+        raise ValueError("Object Z rotation must be between -360 and 360 degrees.")
+    if rotation_direction not in ("Clockwise", "Counterclockwise"):
+        raise ValueError("Rotation direction must be Clockwise or Counterclockwise.")
+    validate_video_dimensions(width, height, video_codec)
+    if bitrate_kbps <= 0:
+        raise ValueError("Video bitrate must be a positive value.")
+    bitrate_kbps = _video_bitrate_for_resolution(width, height, bitrate_kbps)
+    total_frames = duration_seconds * fps
+    selected_shape = normalize_screen_shape(screen_shape)
+
+    requested_backend = str(voxel_backend or "Automatic").strip()
+    if requested_backend not in ("Automatic", "OpenCL GPU", "CPU"):
+        raise ValueError("3D renderer must be Automatic, OpenCL GPU or CPU.")
+    renderer = None
+    selected_backend = "CPU"
+    fallback_reason = None
+    if requested_backend in ("Automatic", "OpenCL GPU"):
+        try:
+            renderer = get_opencl_renderer()
+            selected_backend = "GPU"
+        except Exception as exc:
+            if requested_backend == "OpenCL GPU":
+                raise RuntimeError(
+                    f"OpenCL GPU rendering was selected, but the GPU is unavailable: {exc}"
+                ) from exc
+            fallback_reason = str(exc)
+
+    encoder_info = select_video_encoder(
+        video_codec,
+        encoder_mode=str(encoder_mode or "Automatic"),
+    )
+    ffmpeg_exe = encoder_info["ffmpeg"]
+    command = [
+        ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
+        "-filter_threads", str(_ffmpeg_thread_count()),
+        "-f", "rawvideo", "-pixel_format", "rgb24",
+        "-video_size", f"{width}x{height}", "-framerate", str(fps),
+        "-i", "pipe:0", "-an", "-vf", _ffmpeg_video_output_filter(),
+        "-frames:v", str(total_frames),
+        *_video_encoder_arguments(
+            encoder_info, bitrate_kbps, width, height, fps, quality_mode=False
+        ),
+        "-r", str(fps), "-movflags", "+faststart", output_path,
+    ]
+    # One fresh entropy-seeded PCG64DXSM stream is consumed continuously across
+    # frames. Every call to generate_voxel_scene draws a new coordinate sample
+    # and a new set of voxel colors while retaining the same selected 3D setup.
+    frame_rng = create_random_generator()
+    frame_scene_options = {
+        "output_width": width,
+        "output_height": height,
+        "object_shape": str(scene.get("object_shape", "Sphere")),
+        "voxel_shape": str(scene.get("voxel_shape", "Cube")),
+        "voxel_size": int(scene.get("voxel_size", 4)),
+        "color_depth": int(scene.get("color_depth", 24)),
+        "grayscale": bool(scene.get("grayscale", False)),
+        "rng": frame_rng,
+        "low_bit_palette": scene.get("low_bit_palette"),
+        "max_voxels": scene.get("render_voxel_budget"),
+    }
+
+    process = subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE, bufsize=0, **hidden_subprocess_options(),
+    )
+    if cancel_control is not None:
+        cancel_control.attach_process(process)
+
+    view_state = dict(view_state) if isinstance(view_state, dict) else {}
+    base_orientation = view_orientation_matrix(view_state)
+    zoom = float(view_state.get("zoom", 1.0))
+    pan_x = float(view_state.get("pan_x", 0.0))
+    pan_y = float(view_state.get("pan_y", 0.0))
+    direction_sign = 1.0 if rotation_direction == "Clockwise" else -1.0
+    try:
+        # Apply independent world-axis rotations in a fixed X -> Y -> Z order.
+        # The same normalized progress drives all three axes, and one sampled
+        # zoom ceiling keeps every combined pose safely inside the output frame.
+        def orientation_at_progress(progress):
+            orientation = base_orientation
+            for axis, axis_degrees in (
+                ("X", rotation_x_degrees),
+                ("Y", rotation_degrees),
+                ("Z", rotation_z_degrees),
+            ):
+                if axis_degrees:
+                    orientation = apply_world_axis_rotation(
+                        orientation, axis, axis_degrees * direction_sign * progress
+                    )
+            return orientation
+
+        safe_zoom = zoom
+        if rotation_x_degrees > 0.0 or rotation_degrees > 0.0 or rotation_z_degrees > 0.0:
+            for sample_index in range(73):
+                if cancel_control is not None:
+                    cancel_control.check()
+                progress = sample_index / 72.0
+                orientation = orientation_at_progress(progress)
+                safe_zoom = min(
+                    safe_zoom,
+                    maximum_zoom_for_scene(scene, orientation_matrix=orientation),
+                )
+
+        for frame_number in range(total_frames):
+            if cancel_control is not None:
+                cancel_control.check()
+            # Render a distinct orientation for every output frame. Dividing
+            # by total_frames (rather than total_frames - 1) avoids duplicating
+            # the starting pose as the final frame of a seamless full turn.
+            progress = frame_number / max(1, total_frames)
+            orientation = orientation_at_progress(progress)
+            # B-mode animation: generate a completely fresh voxel arrangement
+            # and fresh voxel colors for every output frame. Object shape,
+            # voxel shape/size, color settings and custom low-bit palette stay
+            # constant across the clip.
+            frame_scene = generate_voxel_scene(**frame_scene_options)
+            if int(frame_scene.get("occupied_voxels", 0)) <= 0:
+                raise RuntimeError(
+                    "A 3D video frame contained no voxels. Choose a smaller voxel size "
+                    "or a higher output resolution."
+                )
+            try:
+                frame_rgba, _render_info = render_voxel_scene(
+                    frame_scene,
+                    orientation_matrix=orientation,
+                    zoom=safe_zoom,
+                    pan_x=pan_x,
+                    pan_y=pan_y,
+                    backend=selected_backend,
+                    opencl_renderer=renderer,
+                )
+            except Exception as exc:
+                if requested_backend != "Automatic" or selected_backend != "GPU":
+                    raise
+                selected_backend = "CPU"
+                renderer = None
+                fallback_reason = str(exc)
+                frame_rgba, _render_info = render_voxel_scene(
+                    frame_scene,
+                    orientation_matrix=orientation,
+                    zoom=safe_zoom,
+                    pan_x=pan_x,
+                    pan_y=pan_y,
+                    backend="CPU",
+                    opencl_renderer=None,
+                )
+            if cancel_control is not None:
+                cancel_control.check()
+            frame_rgba = apply_voxel_appearance(
+                frame_rgba,
+                screen_effect=screen_effect,
+                screen_shape=selected_shape,
+            )
+            frame_rgb = composite_voxel_png_on_black(frame_rgba)
+            _write_all_to_pipe(process.stdin, np.asarray(frame_rgb, dtype=np.uint8).tobytes())
+            if progress_callback and (
+                (frame_number + 1) % 2 == 0 or frame_number + 1 == total_frames
+            ):
+                progress_callback(frame_number + 1)
+
+        process.stdin.close()
+        error_text = process.stderr.read().decode("utf-8", errors="replace")
+        process.stderr.close()
+        return_code = process.wait()
+        if return_code != 0:
+            raise RuntimeError(
+                "FFmpeg failed to encode the 3D voxel video."
+                + (f"\n\nFFmpeg details:\n{error_text}" if error_text else "")
+            )
+        if cancel_control is not None:
+            cancel_control.check()
+            cancel_control.detach_process(process)
+        if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
+            raise RuntimeError("FFmpeg finished, but no 3D MP4 file was created.")
+        if progress_callback:
+            progress_callback(total_frames)
+        return {
+            "frames": total_frames,
+            "width": width,
+            "height": height,
+            "backend": selected_backend,
+            "device": opencl_device_label(renderer.device) if renderer is not None else None,
+            "encoder": encoder_info["encoder"],
+            "encoder_label": encoder_info.get("label", encoder_info["encoder"]),
+            "encoder_fallback_reason": encoder_info.get("fallback_reason"),
+            "fallback_reason": fallback_reason,
+            "codec": encoder_info["codec"],
+            "animation_mode": "random_scene_per_frame",
+            "randomized_frames": total_frames,
+            "rotation_axis": "Y",  # Legacy compatibility for existing result consumers.
+            "rotation_degrees": rotation_degrees,
+            "rotation_x_degrees": rotation_x_degrees,
+            "rotation_y_degrees": rotation_degrees,
+            "rotation_z_degrees": rotation_z_degrees,
+            "rotation_axes": {
+                "X": rotation_x_degrees,
+                "Y": rotation_degrees,
+                "Z": rotation_z_degrees,
+            },
+        }
+    except Exception:
+        try:
+            if process.stdin and not process.stdin.closed:
+                process.stdin.close()
+        except Exception:
+            pass
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        _remove_incomplete_video_file(output_path)
+        if cancel_control is not None:
+            cancel_control.detach_process(process)
+            if cancel_control.cancelled:
+                raise VideoExportCancelled("3D video export cancelled. Incomplete output removed.")
+        raise
 
 
 def apply_screen_effect_to_rgb_array(frame, effect="None"):
@@ -7453,7 +7811,7 @@ class RandomPixelGenerator:
         # shared by the UI, but the underlying Pixel and Fractal images are not.
         # A workspace switch restores the matching state instead of showing the
         # most recently rendered image from whichever generator ran last.
-        self._workspace_render_states = {"random": None, "fractal": None}
+        self._workspace_render_states = {"random": None, "fractal": None, "3d": None}
         self.current_fractal_type = DEFAULT_FRACTAL_TYPE
         self.current_fractal_view_state = None
         self.current_numba_threads = None
@@ -7483,6 +7841,19 @@ class RandomPixelGenerator:
         # The selected generator workspace is navigation state, separate from
         # current_image_type, which continues to describe the image in the preview.
         self._active_generator_workspace = "random"
+        self.voxel_preferences_path = os.path.join(
+            os.path.dirname(get_window_position_path()), "3d_workspace_preferences.json"
+        )
+        self._voxel_preferences = load_voxel_preferences(self.voxel_preferences_path)
+        self._voxel3d_scene = None
+        self._voxel3d_view_state = {
+            key: self._voxel_preferences[key]
+            for key in ("rotation_x", "rotation_y", "rotation_z", "orientation_matrix", "zoom", "pan_x", "pan_y")
+        }
+        self.voxel3d_result_queue = queue.Queue()
+        self._voxel3d_pan_drag = None
+        self._voxel3d_rotation_drag = None
+        self._voxel3d_render_info = None
         self.color_depth_preferences_path = get_color_depth_preferences_path()
         self._color_depth_by_mode = load_color_depth_preferences(
             self.color_depth_preferences_path
@@ -7495,6 +7866,15 @@ class RandomPixelGenerator:
         self.applied_screen_effect = "None"
         self.screen_shape_var = tk.StringVar(value="Default")
         self.applied_screen_shape = "Default"
+        # 3D appearance is remembered separately from Random Pixel and Fractal.
+        self.voxel_screen_effect_var = tk.StringVar(
+            value=self._voxel_preferences.get("screen_effect", "None")
+        )
+        self.voxel_screen_shape_var = tk.StringVar(
+            value=self._voxel_preferences.get("screen_shape", "Default")
+        )
+        self.applied_voxel_screen_effect = self.voxel_screen_effect_var.get()
+        self.applied_voxel_screen_shape = self.voxel_screen_shape_var.get()
         self.pixel_size_var = tk.IntVar(
             value=self._workspace_visual_preferences["random"]["pixel_doubling"]
         )
@@ -7513,6 +7893,17 @@ class RandomPixelGenerator:
         self.grayscale_var = tk.BooleanVar(
             value=self._workspace_visual_preferences["random"]["grayscale"]
         )
+        self.voxel_object_shape_var = tk.StringVar(
+            value=self._voxel_preferences["object_shape"]
+        )
+        self.voxel_pixel_shape_var = tk.StringVar(
+            value=self._voxel_preferences["voxel_shape"]
+        )
+        self.voxel_size_var = tk.IntVar(value=self._voxel_preferences["voxel_size"])
+        self.voxel_size_label_var = tk.StringVar(
+            value=f"{self.voxel_size_var.get()}×{self.voxel_size_var.get()}×{self.voxel_size_var.get()}"
+        )
+        self.voxel_backend_var = tk.StringVar(value=self._voxel_preferences["backend"])
         self.pixel_size_label_var = tk.StringVar(
             value=f"{self.pixel_size_var.get()}×{self.pixel_size_var.get()}"
         )
@@ -7527,6 +7918,26 @@ class RandomPixelGenerator:
         )
         self.rotation_degrees_var = tk.IntVar(value=0)
         self.rotation_degrees_label_var = tk.StringVar(value="0°")
+        # Keep video rotation preferences separate by workspace. All three
+        # workspaces default to 0°; 3D animation comes from fresh random voxel
+        # positions and colors generated independently for every output frame.
+        self._workspace_video_rotation_degrees = {
+            "random": 0,
+            "fractal": 0,
+            "3d": int(self._voxel_preferences.get("video_rotation_degrees", 0)),
+        }
+        self.voxel_video_rotation_x_var = tk.IntVar(
+            value=int(self._voxel_preferences.get("video_rotation_x_degrees", 0))
+        )
+        self.voxel_video_rotation_x_label_var = tk.StringVar(
+            value=f"{self.voxel_video_rotation_x_var.get()}°"
+        )
+        self.voxel_video_rotation_z_var = tk.IntVar(
+            value=int(self._voxel_preferences.get("video_rotation_z_degrees", 0))
+        )
+        self.voxel_video_rotation_z_label_var = tk.StringVar(
+            value=f"{self.voxel_video_rotation_z_var.get()}°"
+        )
         self.rotation_direction_var = tk.StringVar(value="Clockwise")
         self.gif_duration_var = tk.IntVar(value=GIF_DEFAULT_SECONDS)
         self.gif_resolution_var = tk.StringVar(
@@ -7564,6 +7975,7 @@ class RandomPixelGenerator:
             navigation_labels = (
                 "▦  Pixel Generator",
                 "✧  Fractal Generator",
+                "◈  3D Pixel Generation",
                 "◷  Animation Studio",
             )
             longest_navigation_label = max(
@@ -7597,6 +8009,11 @@ class RandomPixelGenerator:
             style="StudioNav.TButton",
         )
         self.fractal_workspace_button.pack(fill="x", pady=3)
+        self.voxel3d_workspace_button = ttk.Button(
+            self.workspace_rail, text="◈  3D Pixel Generation",
+            command=self.show_3d_pixel_workspace, style="StudioNav.TButton",
+        )
+        self.voxel3d_workspace_button.pack(fill="x", pady=3)
         self.animation_workspace_button = ttk.Button(
             self.workspace_rail, text="◷  Animation Studio", command=self.open_fractal_animation_studio,
             style="StudioNav.TButton",
@@ -7624,11 +8041,35 @@ class RandomPixelGenerator:
 
         # Right inspector is packed before the expandable center column so it
         # retains a stable width while the preview gets all remaining space.
-        self.inspector = ttk.Frame(
-            studio_shell, padding=(14, 12), width=354, style="StudioSidebar.TFrame"
+        # The inspector is vertically scrollable so the 3D Appearance card
+        # remains accessible on shorter monitors instead of being clipped.
+        self.inspector_container = ttk.Frame(
+            studio_shell, width=366, style="StudioSidebar.TFrame"
         )
-        self.inspector.pack(side="right", fill="y", padx=(12, 0))
-        self.inspector.pack_propagate(False)
+        self.inspector_container.pack(side="right", fill="y", padx=(12, 0))
+        self.inspector_container.pack_propagate(False)
+        inspector_bg = getattr(getattr(self.theme_style, "colors", None), "bg", "#202938")
+        self.inspector_canvas = tk.Canvas(
+            self.inspector_container, highlightthickness=0, bd=0,
+            background=inspector_bg,
+        )
+        self.inspector_scrollbar = ttk.Scrollbar(
+            self.inspector_container, orient="vertical", command=self.inspector_canvas.yview
+        )
+        self.inspector_canvas.configure(yscrollcommand=self.inspector_scrollbar.set)
+        self.inspector_canvas.pack(side="left", fill="both", expand=True)
+        self.inspector_scrollbar.pack(side="right", fill="y")
+        self.inspector = ttk.Frame(
+            self.inspector_canvas, padding=(14, 12), style="StudioSidebar.TFrame"
+        )
+        self.inspector_canvas_window = self.inspector_canvas.create_window(
+            (0, 0), window=self.inspector, anchor="nw"
+        )
+        self.inspector.bind("<Configure>", self._on_inspector_content_configure, add="+")
+        self.inspector_canvas.bind("<Configure>", self._on_inspector_canvas_configure, add="+")
+        self.root.bind_all("<MouseWheel>", self._on_inspector_mousewheel, add="+")
+        self.root.bind_all("<Button-4>", self._on_inspector_mousewheel, add="+")
+        self.root.bind_all("<Button-5>", self._on_inspector_mousewheel, add="+")
         ttk.Label(
             self.inspector, text="GENERATION", style="StudioSection.TLabel"
         ).pack(anchor="w", pady=(0, 10))
@@ -7664,6 +8105,7 @@ class RandomPixelGenerator:
             self.inspector, text="Pixel Structure", padding=(10, 9), style="StudioCard.TLabelframe"
         )
         pixel_card.pack(fill="x", pady=(0, 10))
+        self.pixel_structure_card = pixel_card
         pixel_scale_header = ttk.Frame(pixel_card, style="StudioCardContent.TFrame")
         pixel_scale_header.pack(fill="x")
         ttk.Label(pixel_scale_header, text="Pixel doubling", style="StudioField.TLabel").pack(side="left")
@@ -7715,6 +8157,7 @@ class RandomPixelGenerator:
             self.inspector, text="Appearance", padding=(10, 9), style="StudioCard.TLabelframe"
         )
         appearance_card.pack(fill="x", pady=(0, 10))
+        self.appearance_card = appearance_card
         self.fractal_controls_frame = ttk.Frame(
             appearance_card, style="StudioCardContent.TFrame"
         )
@@ -7757,6 +8200,87 @@ class RandomPixelGenerator:
         )
         self.screen_shape_combo.pack(fill="x", pady=(3, 8))
         self.screen_shape_combo.bind("<<ComboboxSelected>>", self._on_screen_shape_change)
+        self.voxel_appearance_hint = ttk.Label(
+            appearance_card,
+            text="Applies to the 3D voxel image while preserving its transparent background.",
+            style="StudioCardMuted.TLabel", justify="left", wraplength=290,
+        )
+        self.voxel_appearance_hint.pack_forget()
+
+        self.voxel3d_controls_frame = ttk.LabelFrame(
+            self.inspector, text="3D Pixel Structure", padding=(10, 9),
+            style="StudioCard.TLabelframe",
+        )
+        ttk.Label(
+            self.voxel3d_controls_frame, text="Invisible object boundary",
+            style="StudioField.TLabel",
+        ).pack(anchor="w")
+        self.voxel_object_shape_combo = ttk.Combobox(
+            self.voxel3d_controls_frame, textvariable=self.voxel_object_shape_var,
+            values=VOXEL_OBJECT_SHAPES, state="readonly", width=24,
+        )
+        self.voxel_object_shape_combo.pack(fill="x", pady=(3, 8))
+        self.voxel_object_shape_combo.bind(
+            "<<ComboboxSelected>>", self._on_voxel3d_boundary_change
+        )
+        ttk.Label(
+            self.voxel3d_controls_frame, text="Voxel shape",
+            style="StudioField.TLabel",
+        ).pack(anchor="w")
+        self.voxel_pixel_shape_combo = ttk.Combobox(
+            self.voxel3d_controls_frame, textvariable=self.voxel_pixel_shape_var,
+            values=VOXEL_PIXEL_SHAPES, state="readonly", width=24,
+        )
+        self.voxel_pixel_shape_combo.pack(fill="x", pady=(3, 8))
+        self.voxel_pixel_shape_combo.bind(
+            "<<ComboboxSelected>>", self._on_voxel3d_option_change
+        )
+        ttk.Label(
+            self.voxel3d_controls_frame, text="Voxel size",
+            style="StudioField.TLabel",
+        ).pack(anchor="w")
+        voxel_size_row = ttk.Frame(
+            self.voxel3d_controls_frame, style="StudioCardContent.TFrame"
+        )
+        voxel_size_row.pack(fill="x", pady=(3, 8))
+        self.voxel_size_combo = ttk.Combobox(
+            voxel_size_row, textvariable=self.voxel_size_var,
+            values=VOXEL_SIZE_OPTIONS, state="readonly", width=8,
+        )
+        self.voxel_size_combo.pack(side="left")
+        ttk.Label(
+            voxel_size_row, textvariable=self.voxel_size_label_var,
+            style="StudioValue.TLabel",
+        ).pack(side="left", padx=(9, 0))
+        self.voxel_size_combo.bind(
+            "<<ComboboxSelected>>", self._on_voxel3d_option_change
+        )
+        ttk.Label(
+            self.voxel3d_controls_frame,
+            text=f"Object boundary: {OBJECT_BOUNDARY_FRACTION:.0%} of the smaller output dimension\n"
+                 "Maximum occupancy: 50% · voxel count is capped for speed",
+            style="StudioCardMuted.TLabel", justify="left",
+        ).pack(anchor="w", pady=(0, 8))
+        ttk.Label(
+            self.voxel3d_controls_frame, text="3D compute backend",
+            style="StudioField.TLabel",
+        ).pack(anchor="w")
+        self.voxel_backend_combo = ttk.Combobox(
+            self.voxel3d_controls_frame, textvariable=self.voxel_backend_var,
+            values=("Automatic", "OpenCL GPU", "CPU"),
+            state="readonly", width=24,
+        )
+        self.voxel_backend_combo.pack(fill="x", pady=(3, 0))
+        self.voxel_backend_combo.bind(
+            "<<ComboboxSelected>>", self._on_voxel3d_option_change
+        )
+        ttk.Label(
+            self.voxel3d_controls_frame,
+            text="Automatic uses OpenCL GPU projection when available; otherwise CPU fallback.",
+            style="StudioCardMuted.TLabel", justify="left", wraplength=290,
+        ).pack(anchor="w", pady=(7, 0))
+        self.voxel3d_controls_frame.pack_forget()
+
         warning_frame = ttk.Frame(self.inspector)
         warning_frame.pack(fill="x")
         self.random_video_resolution_warning = ttk.Label(
@@ -7818,6 +8342,10 @@ class RandomPixelGenerator:
             primary_actions_frame, text="Generate Fractal", command=self.generate_fractal,
             style="StudioSecondary.TButton",
         )
+        self.voxel3d_button = ttk.Button(
+            primary_actions_frame, text="Generate 3D Pixels",
+            command=self.generate_3d_pixels, style="StudioSecondary.TButton",
+        )
         self.save_button = ttk.Button(
             primary_actions_frame, text="Save PNG", command=self.save_image,
             state="disabled", style="StudioUtility.TButton",
@@ -7838,6 +8366,7 @@ class RandomPixelGenerator:
         )
         self.gif_button.pack(side="left")
         self.cancel_video_button.pack_forget()
+        self.voxel3d_button.pack_forget()
 
         # The advanced controls remain a full-width, expandable drawer so
         # their longer sliders never squeeze the main inspector or preview.
@@ -7884,6 +8413,38 @@ class RandomPixelGenerator:
             state="readonly",
         )
         self.video_codec_combo.pack(anchor="w")
+
+        # In 3D Pixel Generation, keep the rotation direction and reset action
+        # beside the codec selector so the complete 3D export setup is together.
+        # The legacy direction control below remains available in 2D workspaces.
+        self.rotation_3d_direction_frame = ttk.Frame(renderer_codec_frame)
+        self.rotation_3d_direction_frame.pack(side="left", padx=(0, 18), anchor="nw")
+        self.rotation_3d_direction_label = ttk.Label(
+            self.rotation_3d_direction_frame, text="Rotation direction (all axes):"
+        )
+        self.rotation_3d_direction_label.pack(anchor="w")
+        rotation_3d_direction_controls = ttk.Frame(self.rotation_3d_direction_frame)
+        rotation_3d_direction_controls.pack(anchor="w")
+        # Make the combobox a direct child of its row frame. Using pack(in_=...)
+        # with a different widget master can cause Tk to hide/reject the control
+        # on some Tk builds, which made the direction menu disappear.
+        self.rotation_3d_direction_combo = ttk.Combobox(
+            rotation_3d_direction_controls,
+            textvariable=self.rotation_direction_var,
+            values=["Clockwise", "Counterclockwise"],
+            width=17,
+            state="readonly",
+            style="RotationDirection.TCombobox",
+        )
+        self.rotation_3d_direction_combo.pack(side="left")
+        self.rotation_3d_reset_button = ttk.Button(
+            rotation_3d_direction_controls,
+            text="Reset 0°",
+            command=self._reset_3d_rotation_axes,
+            width=10,
+        )
+        self.rotation_3d_reset_button.pack(side="left", padx=(6, 0), anchor="center")
+        self.rotation_3d_direction_frame.pack_forget()
 
         # Renderer and codec are placed first in this panel so they are easy
         # to find together with animation/export settings.
@@ -7942,6 +8503,7 @@ class RandomPixelGenerator:
         )
 
         gif_duration_frame = ttk.Frame(video_controls_frame)
+        self.gif_duration_frame = gif_duration_frame
         gif_duration_frame.grid(row=1, column=2, padx=(18, 0), sticky="nw")
         ttk.Label(gif_duration_frame, text="GIF duration:").grid(
             row=0, column=0, sticky="w"
@@ -7973,6 +8535,7 @@ class RandomPixelGenerator:
         )
 
         gif_resolution_frame = ttk.Frame(video_controls_frame)
+        self.gif_resolution_frame = gif_resolution_frame
         gif_resolution_frame.grid(row=1, column=3, padx=(18, 0), sticky="nw")
         ttk.Label(gif_resolution_frame, text="GIF resolution:").grid(
             row=0, column=0, sticky="w"
@@ -7989,6 +8552,7 @@ class RandomPixelGenerator:
         # The GIF frame-rate selector follows GIF resolution and controls both
         # standard GIF and Fractal Animation Studio GIF exports.
         gif_fps_frame = ttk.Frame(video_controls_frame)
+        self.gif_fps_frame = gif_fps_frame
         gif_fps_frame.grid(row=1, column=4, padx=(14, 0), sticky="nw")
         ttk.Label(gif_fps_frame, text="GIF frame rate:").grid(
             row=0, column=0, sticky="w"
@@ -8001,42 +8565,75 @@ class RandomPixelGenerator:
         # Place rotation controls after the GIF frame-rate switch, keeping
         # Image Rotation before Rotation Direction.
         rotation_controls_frame = ttk.Frame(video_controls_frame)
+        self.rotation_controls_frame = rotation_controls_frame
         rotation_controls_frame.grid(
             row=1, column=5, padx=(14, 0), pady=(0, 0), sticky="nw"
         )
 
-        rotation_frame = ttk.Frame(rotation_controls_frame)
-        rotation_frame.grid(row=0, column=0, sticky="nw")
-        ttk.Label(rotation_frame, text="Image rotation:").grid(
-            row=0, column=0, sticky="w"
-        )
-        self.rotation_scale = tk.Scale(
-            rotation_frame,
-            variable=self.rotation_degrees_var,
-            from_=0,
-            to=VIDEO_MAX_ROTATION_DEGREES,
-            resolution=1,
-            orient="horizontal",
-            showvalue=False,
-            length=330,
-            width=15,
-            sliderlength=18,
-            highlightthickness=0,
-            borderwidth=0,
-            command=self._on_rotation_change,
-        )
-        self.rotation_scale.grid(row=1, column=0, sticky="w")
-        ttk.Label(rotation_frame, text="0°").grid(row=2, column=0, sticky="w")
-        ttk.Label(rotation_frame, textvariable=self.rotation_degrees_label_var).grid(
-            row=2, column=0
-        )
-        ttk.Label(rotation_frame, text="720°").grid(row=2, column=0, sticky="e")
+        def build_axis_rotation_control(parent, axis_name, variable, label_variable, command, length):
+            axis_frame = ttk.Frame(parent)
+            ttk.Label(axis_frame, text=f"Object rotation ({axis_name} axis):").grid(
+                row=0, column=0, sticky="w"
+            )
+            scale = tk.Scale(
+                axis_frame,
+                variable=variable,
+                from_=-360,
+                to=360,
+                resolution=30,
+                orient="horizontal",
+                showvalue=False,
+                length=length,
+                width=15,
+                sliderlength=18,
+                highlightthickness=0,
+                borderwidth=0,
+                command=command,
+            )
+            scale.grid(row=1, column=0, sticky="w")
+            ttk.Label(axis_frame, text="-360°").grid(row=2, column=0, sticky="w")
+            ttk.Label(axis_frame, textvariable=label_variable).grid(row=2, column=0)
+            ttk.Label(axis_frame, text="360°").grid(row=2, column=0, sticky="e")
+            return axis_frame, scale
 
-        direction_frame = ttk.Frame(rotation_controls_frame)
-        direction_frame.grid(row=0, column=1, padx=(14, 0), sticky="nw")
-        ttk.Label(direction_frame, text="Rotation direction:").grid(
-            row=0, column=0, sticky="w"
+        self.rotation_x_frame, self.rotation_x_scale = build_axis_rotation_control(
+            rotation_controls_frame,
+            "X", self.voxel_video_rotation_x_var,
+            self.voxel_video_rotation_x_label_var,
+            self._on_voxel_video_rotation_x_change, 220,
         )
+        self.rotation_x_frame.grid(row=0, column=0, padx=(0, 12), sticky="nw")
+
+        rotation_frame, self.rotation_scale = build_axis_rotation_control(
+            rotation_controls_frame,
+            "Y", self.rotation_degrees_var,
+            self.rotation_degrees_label_var,
+            self._on_rotation_change, 220,
+        )
+        self.rotation_label = rotation_frame.winfo_children()[0]
+        # Start in the legacy 2D label state; workspace switching changes it
+        # to "Object rotation (Y axis)" when the 3D editor is selected.
+        self.rotation_label.configure(text="Image rotation:")
+        self.rotation_frame = rotation_frame
+        rotation_frame.grid(row=0, column=1, padx=(0, 12), sticky="nw")
+
+        self.rotation_z_frame, self.rotation_z_scale = build_axis_rotation_control(
+            rotation_controls_frame,
+            "Z", self.voxel_video_rotation_z_var,
+            self.voxel_video_rotation_z_label_var,
+            self._on_voxel_video_rotation_z_change, 220,
+        )
+        self.rotation_z_frame.grid(row=0, column=2, padx=(0, 12), sticky="nw")
+
+        # Legacy direction selector for Pixel and Fractal workspaces. The 3D
+        # workspace uses the matching selector beside Video codec above.
+        direction_frame = ttk.Frame(rotation_controls_frame)
+        self.rotation_direction_frame = direction_frame
+        direction_frame.grid(row=0, column=3, sticky="nw")
+        self.rotation_direction_label = ttk.Label(
+            direction_frame, text="Rotation direction:"
+        )
+        self.rotation_direction_label.grid(row=0, column=0, sticky="w")
         self.rotation_direction_combo = ttk.Combobox(
             direction_frame,
             textvariable=self.rotation_direction_var,
@@ -8046,6 +8643,11 @@ class RandomPixelGenerator:
             style="RotationDirection.TCombobox",
         )
         self.rotation_direction_combo.grid(row=1, column=0, sticky="w")
+        self.rotation_reset_button = ttk.Button(
+            direction_frame, text="Reset 0°", command=self._reset_3d_rotation_axes,
+            width=10,
+        )
+        self.rotation_reset_button.grid(row=2, column=0, pady=(6, 0), sticky="w")
         self._sync_rotation_direction_control_height()
 
         self.progress = ttk.Progressbar(
@@ -8085,6 +8687,7 @@ class RandomPixelGenerator:
         self.generate_image()
 
         self.root.after(60, self._poll_image_result)
+        self.root.after(80, self._poll_voxel3d_result)
         self.root.after(80, self._poll_video_result)
         self.root.after(80, self._poll_gif_result)
         self.root.after(100, self._poll_batch_result)
@@ -8249,7 +8852,7 @@ class RandomPixelGenerator:
         )
         self.about_menu = tk.Menu(self.root, tearoff=0)
         self._native_theme_menus.append(self.about_menu)
-        self.about_menu.add_command(label="Pixel Generator V1.7.12", command=self.show_about)
+        self.about_menu.add_command(label="RPG Studio V1.8.25", command=self.show_about)
         self.about_menu_button = ttk.Menubutton(
             self.menu_bar, text="About", menu=self.about_menu
         )
@@ -8393,7 +8996,7 @@ class RandomPixelGenerator:
 
         ttk.Label(
             content,
-            text="Pixel Generator V1.7.12",
+            text="RPG Studio V1.8.25",
             font=("Segoe UI", 11, "bold"),
         ).pack(anchor="center", pady=(0, 10))
 
@@ -8493,7 +9096,14 @@ class RandomPixelGenerator:
         active_workspace = getattr(
             self, "_active_generator_workspace", self.current_image_type
         )
-        if active_workspace == "fractal":
+        if active_workspace == "3d":
+            if self.current_image_type == "3d":
+                self.generate_3d_pixels()
+            else:
+                self.status_var.set(
+                    "Resolution saved for 3D Pixel Generation. Click Generate 3D Pixels to render it."
+                )
+        elif active_workspace == "fractal":
             if self.current_image_type == "fractal":
                 self._render_fractal_view(self.current_fractal_view_state)
             else:
@@ -8602,39 +9212,25 @@ class RandomPixelGenerator:
         self._commit_fractal_view(reset_fractal_view_state(self.current_fractal_view_state))
 
     def _set_pixel_interaction_hint_visible(self, image_type):
-        """Update workspace help without changing the shared preview geometry.
-
-        The footer remains packed at a fixed one-line height in both generator
-        workspaces. Previously it was hidden in Fractal mode, which gave the
-        center canvas extra vertical space and caused aspect-aware window fitting
-        to make the Fractal preview slightly wider than the Pixel preview.
-        """
+        """Keep a fixed-height help footer while changing workspace guidance."""
         hint = getattr(self, "pixel_interaction_hint", None)
         if hint is None:
             return
         if image_type == "fractal":
-            help_text = (
-                "Mouse wheel: zoom   ·   Left-drag: pan   ·   "
-                "Right-drag: rotate   ·   Explore fractal view"
-            )
+            help_text = "Mouse wheel: zoom   ·   Left-drag: pan   ·   Right-drag: rotate around cursor"
+        elif image_type == "3d":
+            help_text = "Mouse wheel: zoom   ·   Left-drag: pan   ·   Right-drag: rotate X / Y / Z"
         else:
-            help_text = (
-                "Mouse wheel: pixel doubling   ·   Left-drag: pan   ·   "
-                "Right-drag: rotate   ·   Screen mask stays fixed"
-            )
+            help_text = "Mouse wheel: pixel doubling   ·   Left-drag: pan   ·   Right-drag: rotate"
         try:
             if hint.winfo_manager() != "pack":
                 hint.pack(fill="x", before=self.status_label)
             if hint.cget("text") != help_text:
                 hint.configure(text=help_text)
-            # Updating the single-line text must not call resize_window_to_image:
-            # the canvas and window have the same dimensions in both modes.
             if self._window_geometry_initialized:
                 self.root.update_idletasks()
         except (tk.TclError, TypeError, ValueError):
-            # A screen transition during application shutdown should be harmless.
             pass
-
     def _preview_coordinates(self, x, y):
         """Convert canvas coordinates to normalized image coordinates."""
         bounds = self.preview_bounds
@@ -8649,6 +9245,8 @@ class RandomPixelGenerator:
         )
 
     def _on_fractal_pan_start(self, event):
+        if getattr(self, "current_image_type", None) == "3d":
+            return self._on_voxel3d_pan_start(event)
         image_type = getattr(self, "current_image_type", "random")
         is_fractal = (
             image_type == "fractal"
@@ -8684,6 +9282,16 @@ class RandomPixelGenerator:
             pass
 
     def _on_fractal_pan_motion(self, event):
+        # In 3D mode Button-1 is exclusively a pan gesture. Never fall through
+        # to the legacy 2D interaction state, which may be stale after a
+        # workspace switch and otherwise makes the left button appear to rotate.
+        if getattr(self, "current_image_type", None) == "3d":
+            if getattr(self, "_voxel3d_pan_drag", None) is not None:
+                return self._on_voxel3d_pan_motion(event)
+            return "break"
+        if getattr(self, "_voxel3d_pan_drag", None) is not None:
+            self._voxel3d_pan_drag = None
+            return "break"
         if self._pan_drag is None:
             return
         delta_x = int(event.x) - self._pan_drag["last_x"]
@@ -8702,6 +9310,13 @@ class RandomPixelGenerator:
                 )
 
     def _on_fractal_pan_end(self, event):
+        if getattr(self, "current_image_type", None) == "3d":
+            if getattr(self, "_voxel3d_pan_drag", None) is not None:
+                return self._on_voxel3d_pan_end(event)
+            return "break"
+        if getattr(self, "_voxel3d_pan_drag", None) is not None:
+            self._voxel3d_pan_drag = None
+            return "break"
         if self._pan_drag is None:
             return
         drag = self._pan_drag
@@ -8750,6 +9365,8 @@ class RandomPixelGenerator:
 
     def _on_cursor_rotation_start(self, event):
         """Begin right-button rotation around the cursor's position on the image."""
+        if getattr(self, "current_image_type", None) == "3d":
+            return self._on_voxel3d_rotation_start(event)
         image_type = getattr(self, "current_image_type", "random")
         has_image = getattr(self, "base_image", None) is not None
         if image_type not in ("random", "fractal") or not has_image:
@@ -8779,7 +9396,14 @@ class RandomPixelGenerator:
         return "break"
 
     def _on_cursor_rotation_motion(self, event):
-        """Rotate 10 degrees for every 10 horizontal cursor pixels."""
+        """Handle Button-3 rotation without allowing Button-1 pan to enter it."""
+        if getattr(self, "current_image_type", None) == "3d":
+            if getattr(self, "_voxel3d_rotation_drag", None) is not None:
+                return self._on_voxel3d_rotation_motion(event)
+            return "break"
+        if getattr(self, "_voxel3d_rotation_drag", None) is not None:
+            self._voxel3d_rotation_drag = None
+            return "break"
         drag = getattr(self, "_cursor_rotation_drag", None)
         if drag is None:
             return "break"
@@ -8798,7 +9422,14 @@ class RandomPixelGenerator:
         return "break"
 
     def _on_cursor_rotation_end(self, event):
-        """Commit the right-drag rotation without moving the screen-shape mask."""
+        """Commit Button-3 rotation; 3D Button-1 gestures never reach this path."""
+        if getattr(self, "current_image_type", None) == "3d":
+            if getattr(self, "_voxel3d_rotation_drag", None) is not None:
+                return self._on_voxel3d_rotation_end(event)
+            return "break"
+        if getattr(self, "_voxel3d_rotation_drag", None) is not None:
+            self._voxel3d_rotation_drag = None
+            return "break"
         drag = getattr(self, "_cursor_rotation_drag", None)
         if drag is None:
             return "break"
@@ -8889,6 +9520,8 @@ class RandomPixelGenerator:
         return "break"
 
     def _on_fractal_mousewheel(self, event):
+        if getattr(self, "current_image_type", None) == "3d":
+            return self._on_3d_voxel_mousewheel(event)
         delta = int(getattr(event, "delta", 0))
         if delta == 0:
             return "break"
@@ -8907,6 +9540,9 @@ class RandomPixelGenerator:
         return self._zoom_fractal_at(event.x, event.y, zoom_factor)
 
     def _on_fractal_mousewheel_linux(self, event):
+        if getattr(self, "current_image_type", None) == "3d":
+            factor = 1.1 if int(getattr(event, "num", 0)) == 4 else 1.0 / 1.1
+            return self._zoom_voxel3d(event.x, event.y, factor)
         if self.current_image_type == "random":
             wheel_steps = 1 if int(getattr(event, "num", 0)) == 4 else -1
             return self._adjust_pixel_size_from_mousewheel(
@@ -8957,6 +9593,10 @@ class RandomPixelGenerator:
         """Select the Fractal workspace without generating new content."""
         return self._switch_generator_workspace("fractal")
 
+    def show_3d_pixel_workspace(self):
+        """Select the 3D voxel workspace without generating new content."""
+        return self._switch_generator_workspace("3d")
+
     def _workspace_operation_busy(self):
         """Return whether a render or export currently owns shared render state."""
         return any(bool(getattr(self, name, False)) for name in (
@@ -8968,10 +9608,9 @@ class RandomPixelGenerator:
         """Apply deferred workspace settings once shared render/export work is idle."""
         if self._workspace_operation_busy():
             return False
-        target_mode = (
-            "fractal" if getattr(self, "_active_generator_workspace", "random") == "fractal"
-            else "random"
-        )
+        target_mode = getattr(self, "_active_generator_workspace", "random")
+        if target_mode not in ("random", "fractal", "3d"):
+            target_mode = "random"
         if getattr(self, "_active_color_depth_mode", "random") != target_mode:
             self._activate_color_depth_mode(target_mode)
         if getattr(self, "_active_visual_preferences_mode", "random") != target_mode:
@@ -8987,11 +9626,11 @@ class RandomPixelGenerator:
         """
         states = getattr(self, "_workspace_render_states", None)
         if not isinstance(states, dict):
-            self._workspace_render_states = {"random": None, "fractal": None}
+            self._workspace_render_states = {"random": None, "fractal": None, "3d": None}
             states = self._workspace_render_states
 
         mode = mode or getattr(self, "current_image_type", "random")
-        mode = "fractal" if mode == "fractal" else "random"
+        mode = mode if mode in ("random", "fractal", "3d") else "random"
         # Never save a Pixel image under Fractal (or vice versa) when the active
         # navigation workspace and the currently displayed render differ.
         if getattr(self, "current_image_type", mode) != mode:
@@ -9033,12 +9672,17 @@ class RandomPixelGenerator:
                 for item in getattr(self, "fractal_history", [])
             ],
             "fractal_history_index": getattr(self, "fractal_history_index", -1),
+            "voxel3d_scene": getattr(self, "_voxel3d_scene", None) if mode == "3d" else None,
+            "voxel3d_view_state": (
+                dict(getattr(self, "_voxel3d_view_state", {})) if mode == "3d" else None
+            ),
+            "voxel3d_render_info": getattr(self, "_voxel3d_render_info", None) if mode == "3d" else None,
         }
         return True
 
     def _restore_workspace_render_state(self, mode):
         """Restore a generator's own last render, or clear the canvas if absent."""
-        mode = "fractal" if mode == "fractal" else "random"
+        mode = mode if mode in ("random", "fractal", "3d") else "random"
         state = getattr(self, "_workspace_render_states", {}).get(mode)
 
         if state is None:
@@ -9064,6 +9708,9 @@ class RandomPixelGenerator:
             self._cursor_rotation_backend = None
             self.fractal_history = []
             self.fractal_history_index = -1
+            if mode == "3d":
+                self._voxel3d_scene = None
+                self._voxel3d_render_info = None
             self.preview_photo = None
             self.preview_bounds = None
             canvas = getattr(self, "canvas", None)
@@ -9099,6 +9746,14 @@ class RandomPixelGenerator:
                 for item in state.get("fractal_history", [])
             ]
             self.fractal_history_index = int(state.get("fractal_history_index", -1))
+            if mode == "3d":
+                self._voxel3d_scene = state.get("voxel3d_scene")
+                saved_voxel_view = state.get("voxel3d_view_state")
+                self._voxel3d_view_state = (
+                    dict(saved_voxel_view) if isinstance(saved_voxel_view, dict)
+                    else dict(self._voxel_preferences)
+                )
+                self._voxel3d_render_info = state.get("voxel3d_render_info")
             self.preview_photo = None
             self.preview_bounds = None
             if self.image is not None:
@@ -9125,89 +9780,226 @@ class RandomPixelGenerator:
         return state is not None and self.image is not None
 
     def _switch_generator_workspace(self, image_type):
-        """Switch to a workspace and restore that generator's own last render."""
-        target_mode = "fractal" if image_type == "fractal" else "random"
+        """Switch workspaces and restore the image that belongs to each generator."""
+        target_mode = image_type if image_type in ("random", "fractal", "3d") else "random"
         busy = self._workspace_operation_busy()
         previous_mode = getattr(self, "_active_generator_workspace", "random")
-
-        # Save the outgoing workspace's render and control settings before
-        # loading the destination.  This is safe during a render: workers only
-        # publish their result through the queue, and the UI thread owns images.
         self._save_workspace_render_state(previous_mode)
         self._remember_color_depth_selection()
         self._remember_workspace_visual_preferences()
+        rotation_var = getattr(self, "rotation_degrees_var", None)
+        rotation_by_workspace = getattr(self, "_workspace_video_rotation_degrees", None)
+        if rotation_var is not None and isinstance(rotation_by_workspace, dict):
+            try:
+                rotation_by_workspace[previous_mode] = max(
+                    0, min(VIDEO_MAX_ROTATION_DEGREES, int(rotation_var.get()))
+                )
+            except (TypeError, ValueError, tk.TclError):
+                pass
+            if previous_mode == "3d":
+                self._persist_voxel_preferences()
         self._active_generator_workspace = target_mode
+        if rotation_var is not None and isinstance(rotation_by_workspace, dict):
+            selected_rotation = rotation_by_workspace.get(
+                target_mode, 360 if target_mode == "3d" else 0
+            )
+            try:
+                rotation_var.set(int(selected_rotation))
+                self.rotation_degrees_label_var.set(f"{int(selected_rotation)}°")
+            except (AttributeError, tk.TclError, TypeError, ValueError):
+                pass
+        if target_mode == "3d":
+            for variable_name, preference_key, label_name in (
+                ("voxel_video_rotation_x_var", "video_rotation_x_degrees", "voxel_video_rotation_x_label_var"),
+                ("voxel_video_rotation_z_var", "video_rotation_z_degrees", "voxel_video_rotation_z_label_var"),
+            ):
+                variable = getattr(self, variable_name, None)
+                if variable is not None:
+                    selected = int((getattr(self, "_voxel_preferences", {}) or {}).get(preference_key, 0))
+                    variable.set(selected)
+                    label_var = getattr(self, label_name, None)
+                    if label_var is not None:
+                        label_var.set(f"{selected}°")
         if not busy:
             self._sync_selected_workspace_preferences()
-
         has_target_preview = self._restore_workspace_render_state(target_mode)
         self._update_workspace_navigation_state()
         self._update_workspace_control_states(busy=busy)
-
-        next_action = "Generate Fractal" if target_mode == "fractal" else "Generate Pixels"
-        if has_target_preview:
-            subtitle = (
-                "Last Fractal render restored · Generate Fractal to create another"
-                if target_mode == "fractal" else
-                "Last Pixel render restored · Generate Pixels to create another"
-            )
-            message = f"{target_mode.title()} workspace selected. Its previous render has been restored."
-        else:
-            subtitle = f"No {target_mode.title()} render yet · use {next_action} to create content"
-            message = f"{target_mode.title()} workspace selected. No previous render is saved yet."
+        self._update_random_video_resolution_restriction_ui(busy=busy)
+        titles = {
+            "random": ("Pixel Generator", "Generate Pixels", "LIVE CANVAS — RANDOM PIXEL", "Last Pixel render restored"),
+            "fractal": ("Fractal Generator", "Generate Fractal", "LIVE CANVAS — FRACTAL", "Last Fractal render restored"),
+            "3d": ("3D Pixel Generation", "Generate 3D Pixels", "LIVE CANVAS — 3D PIXEL GENERATION", "Last 3D voxel render restored"),
+        }
+        title, next_action, heading, restored = titles[target_mode]
+        subtitle = (
+            f"{restored} · use {next_action} to create another"
+            if has_target_preview else
+            f"No {title} render yet · use {next_action} to create content"
+        )
+        message = (
+            f"{title} workspace selected. Its previous render has been restored."
+            if has_target_preview else
+            f"{title} workspace selected. No previous render is saved yet."
+        )
         if busy:
             message += " The current operation continues; its result will be saved in its own workspace."
         if hasattr(self, "workspace_heading_label"):
-            self.workspace_heading_label.configure(
-                text="LIVE CANVAS — FRACTAL" if target_mode == "fractal"
-                else "LIVE CANVAS — RANDOM PIXEL"
-            )
+            self.workspace_heading_label.configure(text=heading)
         if hasattr(self, "workspace_subtitle_label"):
             self.workspace_subtitle_label.configure(text=subtitle)
         if hasattr(self, "status_var"):
             self.status_var.set(message)
         return True
+    def _on_inspector_content_configure(self, _event=None):
+        """Keep the settings inspector scroll region synchronized with its cards."""
+        canvas = getattr(self, "inspector_canvas", None)
+        if canvas is None:
+            return
+        try:
+            canvas.configure(scrollregion=canvas.bbox("all"))
+        except tk.TclError:
+            pass
+
+    def _on_inspector_canvas_configure(self, event):
+        """Stretch the inner inspector frame to the viewport width."""
+        canvas = getattr(self, "inspector_canvas", None)
+        window_id = getattr(self, "inspector_canvas_window", None)
+        if canvas is None or window_id is None:
+            return
+        try:
+            canvas.itemconfigure(window_id, width=max(1, int(event.width)))
+        except tk.TclError:
+            pass
+
+    def _on_inspector_mousewheel(self, event):
+        """Scroll the right inspector when the pointer is over its viewport."""
+        container = getattr(self, "inspector_container", None)
+        canvas = getattr(self, "inspector_canvas", None)
+        if container is None or canvas is None:
+            return None
+        try:
+            pointer_x = int(event.x_root)
+            left = int(container.winfo_rootx())
+            right = left + int(container.winfo_width())
+            if not left <= pointer_x <= right:
+                return None
+            button_number = getattr(event, "num", None)
+            if button_number == 4:
+                steps = -3
+            elif button_number == 5:
+                steps = 3
+            else:
+                delta = int(getattr(event, "delta", 0))
+                if delta == 0:
+                    return None
+                steps = -int(delta / 120)
+                if steps == 0:
+                    steps = -1 if delta > 0 else 1
+            canvas.yview_scroll(steps, "units")
+            return "break"
+        except (tk.TclError, TypeError, ValueError):
+            return None
 
     def _update_workspace_navigation_state(self):
-        """Apply the selected workspace's view without generating or replacing content."""
-        mode = "fractal" if getattr(self, "_active_generator_workspace", "random") == "fractal" else "random"
-        pixel_style = "StudioNavActive.TButton" if mode == "random" else "StudioNav.TButton"
-        fractal_style = "StudioNavActive.TButton" if mode == "fractal" else "StudioNav.TButton"
-        for name, style in (
-            ("pixel_workspace_button", pixel_style),
-            ("fractal_workspace_button", fractal_style),
-        ):
+        """Show the controls and primary action for the selected workspace."""
+        mode = getattr(self, "_active_generator_workspace", "random")
+        if mode not in ("random", "fractal", "3d"):
+            mode = "random"
+        for name in ("pixel_workspace_button", "fractal_workspace_button", "voxel3d_workspace_button"):
             control = getattr(self, name, None)
-            if control is not None:
-                control.configure(style=style)
+            if control is None:
+                continue
+            selected = (
+                (name == "pixel_workspace_button" and mode == "random")
+                or (name == "fractal_workspace_button" and mode == "fractal")
+                or (name == "voxel3d_workspace_button" and mode == "3d")
+            )
+            control.configure(style="StudioNavActive.TButton" if selected else "StudioNav.TButton")
 
-        # Each workspace has one visible primary generation action. Navigation
-        # therefore changes the actual workspace view, not only the highlight.
-        pixel_action = getattr(self, "generate_button", None)
-        fractal_action = getattr(self, "fractal_button", None)
+        actions = {
+            "random": getattr(self, "generate_button", None),
+            "fractal": getattr(self, "fractal_button", None),
+            "3d": getattr(self, "voxel3d_button", None),
+        }
         save_action = getattr(self, "save_button", None)
-        if mode == "random":
-            if fractal_action is not None and fractal_action.winfo_manager():
-                fractal_action.pack_forget()
-            if pixel_action is not None and not pixel_action.winfo_manager():
-                if save_action is not None and save_action.winfo_manager():
-                    pixel_action.pack(side="left", padx=(0, 6), before=save_action)
-                else:
-                    pixel_action.pack(side="left", padx=(0, 6))
-        else:
-            if pixel_action is not None and pixel_action.winfo_manager():
-                pixel_action.pack_forget()
-            if fractal_action is not None and not fractal_action.winfo_manager():
-                if save_action is not None and save_action.winfo_manager():
-                    fractal_action.pack(side="left", padx=(0, 6), before=save_action)
-                else:
-                    fractal_action.pack(side="left", padx=(0, 6))
+        for action_mode, action in actions.items():
+            if action is None:
+                continue
+            if action_mode == mode:
+                if not action.winfo_manager():
+                    if save_action is not None and save_action.winfo_manager():
+                        action.pack(side="left", padx=(0, 6), before=save_action)
+                    else:
+                        action.pack(side="left", padx=(0, 6))
+                action.configure(style="StudioPrimary.TButton")
+            else:
+                if action.winfo_manager():
+                    action.pack_forget()
+                action.configure(style="StudioSecondary.TButton")
 
-        # Random pixel dimensions belong only to the Pixel workspace; fractal
-        # family and view-reset controls belong only to the Fractal workspace.
+        # 3D keeps its own geometry controls and now also exposes the shared
+        # Appearance card. Fractal-only family/view controls remain hidden.
+        pixel_card = getattr(self, "pixel_structure_card", None)
+        appearance_card = getattr(self, "appearance_card", None)
+        voxel_card = getattr(self, "voxel3d_controls_frame", None)
+        warning_label = getattr(self, "random_video_resolution_warning", None)
+        warning_sibling = getattr(warning_label, "master", None) if warning_label is not None else None
+        if mode == "3d":
+            if pixel_card is not None and pixel_card.winfo_manager():
+                pixel_card.pack_forget()
+            if appearance_card is not None and not appearance_card.winfo_manager():
+                if warning_sibling is not None:
+                    appearance_card.pack(fill="x", pady=(0, 10), before=warning_sibling)
+                else:
+                    appearance_card.pack(fill="x", pady=(0, 10))
+            if voxel_card is not None and not voxel_card.winfo_manager():
+                if appearance_card is not None and appearance_card.winfo_manager():
+                    voxel_card.pack(fill="x", pady=(0, 10), before=appearance_card)
+                elif warning_sibling is not None:
+                    voxel_card.pack(fill="x", pady=(0, 10), before=warning_sibling)
+                else:
+                    voxel_card.pack(fill="x", pady=(0, 10))
+        else:
+            if voxel_card is not None and voxel_card.winfo_manager():
+                voxel_card.pack_forget()
+            if pixel_card is not None and not pixel_card.winfo_manager():
+                if appearance_card is not None and appearance_card.winfo_manager():
+                    pixel_card.pack(fill="x", pady=(0, 10), before=appearance_card)
+                elif warning_sibling is not None:
+                    pixel_card.pack(fill="x", pady=(0, 10), before=warning_sibling)
+                else:
+                    pixel_card.pack(fill="x", pady=(0, 10))
+            if appearance_card is not None and not appearance_card.winfo_manager():
+                if warning_sibling is not None:
+                    appearance_card.pack(fill="x", pady=(0, 10), before=warning_sibling)
+                else:
+                    appearance_card.pack(fill="x", pady=(0, 10))
+
+        # The Appearance card reuses the same controls, but 3D has its own
+        # saved effect/shape choices so they do not overwrite Pixel or Fractal.
+        effect_combo = getattr(self, "effect_combo", None)
+        shape_combo = getattr(self, "screen_shape_combo", None)
+        if effect_combo is not None:
+            effect_combo.configure(
+                textvariable=(self.voxel_screen_effect_var if mode == "3d" else self.screen_effect_var)
+            )
+        if shape_combo is not None:
+            shape_combo.configure(
+                textvariable=(self.voxel_screen_shape_var if mode == "3d" else self.screen_shape_var)
+            )
+        voxel_hint = getattr(self, "voxel_appearance_hint", None)
+        if voxel_hint is not None:
+            if mode == "3d":
+                if not voxel_hint.winfo_manager():
+                    voxel_hint.pack(anchor="w", pady=(6, 0))
+            elif voxel_hint.winfo_manager():
+                voxel_hint.pack_forget()
+
         random_dimensions = getattr(self, "random_pixel_dimensions_frame", None)
         random_separator = getattr(self, "pixel_dimensions_separator", None)
         fractal_controls = getattr(self, "fractal_controls_frame", None)
+        screen_effect_label = getattr(self, "screen_effect_label", None)
         if mode == "random":
             if random_separator is not None and not random_separator.winfo_manager():
                 random_separator.pack(fill="x", pady=(10, 8))
@@ -9218,68 +10010,131 @@ class RandomPixelGenerator:
                     random_dimensions.pack(fill="x")
             if fractal_controls is not None and fractal_controls.winfo_manager():
                 fractal_controls.pack_forget()
-        else:
+        elif mode == "fractal":
             if random_dimensions is not None and random_dimensions.winfo_manager():
                 random_dimensions.pack_forget()
             if random_separator is not None and random_separator.winfo_manager():
                 random_separator.pack_forget()
             if fractal_controls is not None and not fractal_controls.winfo_manager():
-                screen_effect_label = getattr(self, "screen_effect_label", None)
                 if screen_effect_label is not None and screen_effect_label.winfo_manager():
                     fractal_controls.pack(fill="x", pady=(0, 8), before=screen_effect_label)
                 else:
                     fractal_controls.pack(fill="x", pady=(0, 8))
+        else:
+            for control in (random_dimensions, random_separator, fractal_controls):
+                if control is not None and control.winfo_manager():
+                    control.pack_forget()
 
-        if pixel_action is not None:
-            pixel_action.configure(
-                style="StudioPrimary.TButton" if mode == "random" else "StudioSecondary.TButton"
+        # The shared MP4 export workflow is also available for 3D voxel scenes.
+        # GIF export remains hidden in 3D; its preset palette/resolution path is
+        # not used by the voxel video encoder.
+        video_control = getattr(self, "video_button", None)
+        gif_control = getattr(self, "gif_button", None)
+        if video_control is not None and not video_control.winfo_manager():
+            video_control.pack(side="left", padx=(0, 6))
+        if gif_control is not None:
+            if mode == "3d" and gif_control.winfo_manager():
+                gif_control.pack_forget()
+            elif mode != "3d" and not gif_control.winfo_manager():
+                gif_control.pack(side="left")
+
+        # The shared drawer contains both MP4 and GIF settings. In 3D mode,
+        # retain only video controls so unrelated GIF options do not appear.
+        for attribute in ("gif_duration_frame", "gif_resolution_frame", "gif_fps_frame"):
+            gif_frame = getattr(self, attribute, None)
+            if gif_frame is None:
+                continue
+            if mode == "3d":
+                if gif_frame.winfo_manager():
+                    gif_frame.grid_remove()
+            elif not gif_frame.winfo_manager():
+                gif_frame.grid()
+        rotation_controls = getattr(self, "rotation_controls_frame", None)
+        if rotation_controls is not None:
+            rotation_controls.grid_configure(column=2 if mode == "3d" else 5)
+
+        rotation_label = getattr(self, "rotation_label", None)
+        if rotation_label is not None:
+            rotation_label.configure(
+                text="Object rotation (Y axis):" if mode == "3d" else "Image rotation:"
             )
-        if fractal_action is not None:
-            fractal_action.configure(
-                style="StudioPrimary.TButton" if mode == "fractal" else "StudioSecondary.TButton"
-            )
+        rotation_frame = getattr(self, "rotation_frame", None)
+        if rotation_frame is not None:
+            rotation_frame.grid_configure(column=1 if mode == "3d" else 0)
+        # X/Z are additional 3D-only controls. The existing Y slider is reused
+        # for the legacy 2D image-rotation setting in Pixel and Fractal modes.
+        for frame_name, column in (("rotation_x_frame", 0), ("rotation_z_frame", 2)):
+            axis_frame = getattr(self, frame_name, None)
+            if axis_frame is None:
+                continue
+            if mode == "3d":
+                axis_frame.grid(row=0, column=column, padx=(0, 12), sticky="nw")
+            elif axis_frame.winfo_manager():
+                axis_frame.grid_remove()
+        direction_frame = getattr(self, "rotation_direction_frame", None)
+        if direction_frame is not None:
+            if mode == "3d":
+                if direction_frame.winfo_manager():
+                    direction_frame.grid_remove()
+            else:
+                direction_frame.grid_configure(
+                    row=0, column=1, columnspan=1, padx=(14, 0), pady=(0, 0), sticky="nw"
+                )
+                direction_frame.grid()
+        direction_3d_frame = getattr(self, "rotation_3d_direction_frame", None)
+        if direction_3d_frame is not None:
+            if mode == "3d":
+                if not direction_3d_frame.winfo_manager():
+                    direction_3d_frame.pack(side="left", padx=(0, 18), anchor="nw")
+            elif direction_3d_frame.winfo_manager():
+                direction_3d_frame.pack_forget()
+        legacy_direction_label = getattr(self, "rotation_direction_label", None)
+        if legacy_direction_label is not None:
+            legacy_direction_label.configure(text="Rotation direction:")
+        direction_3d_label = getattr(self, "rotation_3d_direction_label", None)
+        if direction_3d_label is not None:
+            direction_3d_label.configure(text="Rotation direction (all axes):")
+
         heading = getattr(self, "workspace_heading_label", None)
+        headings = {
+            "random": "LIVE CANVAS — RANDOM PIXEL",
+            "fractal": "LIVE CANVAS — FRACTAL",
+            "3d": "LIVE CANVAS — 3D PIXEL GENERATION",
+        }
         if heading is not None:
-            heading.configure(
-                text="LIVE CANVAS — FRACTAL" if mode == "fractal"
-                else "LIVE CANVAS — RANDOM PIXEL"
-            )
-
+            heading.configure(text=headings[mode])
+        self._set_pixel_interaction_hint_visible(mode)
     def _update_workspace_control_states(self, busy=None):
-        """Enable only controls that belong to the selected generator workspace."""
+        """Enable only controls that belong to the selected workspace."""
         if busy is None:
-            busy = any(bool(getattr(self, name, False)) for name in (
-                "is_generating", "is_exporting_video", "is_exporting_gif",
-                "is_batch_generating", "is_exporting_animation",
-            ))
+            busy = self._workspace_operation_busy()
         mode = getattr(self, "_active_generator_workspace", "random")
         for name in ("pixel_width_check", "pixel_height_check", "pixel_probability_button"):
             control = getattr(self, name, None)
             if control is not None:
-                control.configure(
-                    state="disabled" if busy or mode != "random" else "normal"
-                )
+                control.configure(state="disabled" if busy or mode != "random" else "normal")
         fractal_type = getattr(self, "fractal_type_combo", None)
         if fractal_type is not None:
-            fractal_type.configure(
-                state="disabled" if busy or mode != "fractal" else "readonly"
-            )
+            fractal_type.configure(state="disabled" if busy or mode != "fractal" else "readonly")
         reset_button = getattr(self, "reset_view_button", None)
         if reset_button is not None:
             can_reset = (
-                mode == "fractal"
-                and getattr(self, "current_image_type", None) == "fractal"
+                mode == "fractal" and getattr(self, "current_image_type", None) == "fractal"
                 and isinstance(getattr(self, "current_fractal_view_state", None), dict)
                 and not busy
             )
             reset_button.configure(state="normal" if can_reset else "disabled")
-        # Workspace navigation is always available, including while a render or
-        # export is running. Shared render settings are deferred until idle.
-        for name in ("pixel_workspace_button", "fractal_workspace_button"):
+        for name in (
+            "voxel_object_shape_combo", "voxel_pixel_shape_combo",
+            "voxel_size_combo", "voxel_backend_combo",
+        ):
+            control = getattr(self, name, None)
+            if control is not None:
+                control.configure(state="disabled" if busy or mode != "3d" else "readonly")
+        for name in ("pixel_workspace_button", "fractal_workspace_button", "voxel3d_workspace_button"):
             control = getattr(self, name, None)
             if control is not None:
                 control.configure(state="normal")
-
     def _persist_workspace_visual_preferences(self):
         """Save independent grayscale and pixel-doubling settings per workspace."""
         preferences = getattr(self, "_workspace_visual_preferences", None)
@@ -9322,7 +10177,7 @@ class RandomPixelGenerator:
     def _activate_workspace_visual_preferences(self, image_type):
         """Load the remembered grayscale and pixel size for Pixel or Fractal mode."""
         global GRAYSCALE_MODE_ENABLED
-        target_mode = "fractal" if image_type == "fractal" else "random"
+        target_mode = image_type if image_type in ("random", "fractal", "3d") else "random"
         current_mode = getattr(self, "_active_visual_preferences_mode", "random")
         if current_mode not in DEFAULT_WORKSPACE_VISUAL_PREFERENCES:
             current_mode = "random"
@@ -9372,7 +10227,7 @@ class RandomPixelGenerator:
     def _activate_color_depth_mode(self, image_type):
         """Switch the depth selector to the independent Pixel or Fractal value."""
         global GRAYSCALE_COLOR_DEPTH
-        target_mode = "fractal" if image_type == "fractal" else "random"
+        target_mode = image_type if image_type in ("random", "fractal", "3d") else "random"
         current_mode = getattr(self, "_active_color_depth_mode", "random")
         if current_mode not in DEFAULT_COLOR_DEPTH_PREFERENCES:
             current_mode = "random"
@@ -9389,32 +10244,41 @@ class RandomPixelGenerator:
         self._persist_color_depth_preferences()
 
     def _on_depth_change(self, _event=None):
-        """Regenerate immediately when the user selects a different color depth."""
+        """Update only the selected workspace when its color depth changes."""
         global GRAYSCALE_COLOR_DEPTH
         try:
             GRAYSCALE_COLOR_DEPTH = int(self.depth_var.get())
         except (TypeError, ValueError):
             GRAYSCALE_COLOR_DEPTH = 1
         self._remember_color_depth_selection()
-        if (self.is_generating or self.is_exporting_video or self.is_exporting_gif
-                or self.is_batch_generating or self.is_exporting_animation):
+        if self._workspace_operation_busy():
             return
+
         active_workspace = getattr(
             self, "_active_generator_workspace", self.current_image_type
         )
-        if active_workspace == "fractal":
+        if active_workspace == "3d":
+            if self.current_image_type == "3d" and getattr(self, "_voxel3d_scene", None):
+                self._recolor_voxel3d_current_scene()
+            else:
+                self.status_var.set(
+                    "Color depth saved for 3D Pixel Generation. "
+                    "Click Generate 3D Pixels to render it."
+                )
+        elif active_workspace == "fractal":
             if self.current_image_type == "fractal":
                 self._render_fractal_view(self.current_fractal_view_state)
             else:
                 self.status_var.set(
                     "Color depth saved for Fractal Generator. Click Generate Fractal to render it."
                 )
-        elif self.current_image_type == "random":
-            self.generate_image()
-        else:
-            self.status_var.set(
-                "Color depth saved for Random Pixel Generator. Click Generate Pixels to render it."
-            )
+        elif active_workspace == "random":
+            if self.current_image_type == "random":
+                self.generate_image()
+            else:
+                self.status_var.set(
+                    "Color depth saved for Random Pixel Generator. Click Generate Pixels to render it."
+                )
 
     def _on_pixel_size_change(self, value=None):
         """Update the label and live preview as the pixel-size slider moves."""
@@ -9429,7 +10293,21 @@ class RandomPixelGenerator:
         self._update_random_video_resolution_restriction_ui()
 
     def _on_screen_effect_apply(self):
-        """Apply the chosen effect to the preview and all subsequent exports."""
+        """Apply the chosen effect to the active workspace preview and exports."""
+        if getattr(self, "_active_generator_workspace", "random") == "3d":
+            selected = str(self.voxel_screen_effect_var.get() or "None")
+            if selected not in SCREEN_EFFECT_OPTIONS:
+                messagebox.showerror("Screen effect", "Choose a supported screen effect.")
+                return
+            self.applied_voxel_screen_effect = selected
+            self._persist_voxel_preferences()
+            if self.current_image_type == "3d" and self.base_image is not None:
+                self._refresh_voxel3d_appearance()
+                self.status_var.set(f"3D screen effect applied: {selected}. Transparent background preserved.")
+            else:
+                self.status_var.set(f"3D screen effect saved: {selected}. It will apply to the next voxel render.")
+            return
+
         selected = str(self.screen_effect_var.get() or "None")
         if selected not in SCREEN_EFFECT_OPTIONS:
             messagebox.showerror("Screen effect", "Choose a supported screen effect.")
@@ -9453,6 +10331,22 @@ class RandomPixelGenerator:
 
     def _on_screen_shape_change(self, _event=None):
         """Apply the selected screen silhouette immediately to the preview and exports."""
+        if getattr(self, "_active_generator_workspace", "random") == "3d":
+            try:
+                selected = normalize_screen_shape(self.voxel_screen_shape_var.get())
+            except ValueError as exc:
+                messagebox.showerror("Screen shape", str(exc))
+                self.voxel_screen_shape_var.set(self.applied_voxel_screen_shape)
+                return
+            self.applied_voxel_screen_shape = selected
+            self._persist_voxel_preferences()
+            if self.current_image_type == "3d" and self.base_image is not None:
+                self._refresh_voxel3d_appearance()
+                self.status_var.set(f"3D screen shape applied: {selected}. Transparent background preserved.")
+            else:
+                self.status_var.set(f"3D screen shape saved: {selected}. It will apply to the next voxel render.")
+            return
+
         try:
             selected = normalize_screen_shape(self.screen_shape_var.get())
         except ValueError as exc:
@@ -9589,6 +10483,17 @@ class RandomPixelGenerator:
             f"Effect: {self.applied_screen_effect} | "
             f"Screen shape: {getattr(self, 'applied_screen_shape', 'Default')}"
         )
+        if self.current_image_type == "3d":
+            scene = getattr(self, "_voxel3d_scene", None) or {}
+            info = getattr(self, "_voxel3d_render_info", None) or {}
+            self.status_var.set(
+                f"3D {scene.get('object_shape', 'voxel').lower()} · "
+                f"{scene.get('occupied_voxels', 0):,} voxels · "
+                f"{self.current_depth}-bit · "
+                f"{info.get('backend', 'CPU')} projection · "
+                "transparent background"
+            )
+            return
         source_label = (
             f"{self.current_fractal_type} fractal"
             if self.current_image_type == "fractal"
@@ -9651,37 +10556,80 @@ class RandomPixelGenerator:
         self.fps_label_var.set(f"{self._get_selected_fps()} FPS")
 
     def _sync_rotation_direction_control_height(self):
-        """Match the direction combobox height to the adjacent rotation slider."""
-        combo = getattr(self, "rotation_direction_combo", None)
-        scale = getattr(self, "rotation_scale", None)
-        if combo is None or scale is None:
-            return
-
-        # A compact style keeps the read-only selector visually balanced with
-        # the classic Tk scale.  The slider thickness is then adjusted by the
-        # exact measured difference, which works across themes and DPI scales.
+        """Style the direction selector without changing any rotation slider."""
+        # X, Y and Z are built by the same helper with the same Tk Scale
+        # dimensions.  Do not resize the Y scale to match the combobox: its
+        # ``width`` option controls the slider's thickness and made Y visibly
+        # taller than the X and Z controls on some themes / DPI settings.
         try:
             configure_style = getattr(self.theme_style, "configure", None)
             if callable(configure_style):
                 configure_style("RotationDirection.TCombobox", padding=(6, 1, 6, 1))
-            self.root.update_idletasks()
-            combo_height = int(combo.winfo_reqheight())
-            scale_height = int(scale.winfo_reqheight())
-            if combo_height != scale_height:
-                current_width = int(scale.cget("width"))
-                scale.configure(width=max(1, current_width + combo_height - scale_height))
-                self.root.update_idletasks()
         except (tk.TclError, TypeError, ValueError):
             # A theme engine may not expose custom style configuration; retain
             # the standard widget appearance rather than blocking app startup.
             pass
 
     def _on_rotation_change(self, value=None):
+        mode = getattr(self, "_active_generator_workspace", "random")
         if value is not None:
-            self.rotation_degrees_var.set(max(0, min(VIDEO_MAX_ROTATION_DEGREES, int(round(float(value))))))
-        self.rotation_degrees_label_var.set(
-            f"{int(self.rotation_degrees_var.get())}°"
-        )
+            raw_degrees = int(round(float(value)))
+            if mode == "3d":
+                raw_degrees = max(-360, min(360, raw_degrees))
+                raw_degrees = int((abs(raw_degrees) + 15) // 30) * 30 * (1 if raw_degrees >= 0 else -1)
+            else:
+                raw_degrees = max(0, min(VIDEO_MAX_ROTATION_DEGREES, raw_degrees))
+            self.rotation_degrees_var.set(raw_degrees)
+        degrees = int(self.rotation_degrees_var.get())
+        self.rotation_degrees_label_var.set(f"{degrees}°")
+        mode = getattr(self, "_active_generator_workspace", "random")
+        workspace_values = getattr(self, "_workspace_video_rotation_degrees", None)
+        if isinstance(workspace_values, dict):
+            workspace_values[mode] = degrees
+        if mode == "3d" and hasattr(self, "voxel_preferences_path"):
+            self._persist_voxel_preferences()
+
+    def _on_voxel_video_rotation_x_change(self, value=None):
+        """Remember the independent 3D video X-axis rotation amount."""
+        try:
+            degrees = int(round(float(value))) if value is not None else int(
+                self.voxel_video_rotation_x_var.get()
+            )
+            degrees = max(-360, min(360, degrees))
+            degrees = int((abs(degrees) + 15) // 30) * 30 * (1 if degrees >= 0 else -1)
+            self.voxel_video_rotation_x_var.set(degrees)
+            self.voxel_video_rotation_x_label_var.set(f"{degrees}°")
+            if getattr(self, "_active_generator_workspace", None) == "3d":
+                self._persist_voxel_preferences()
+        except (AttributeError, TypeError, ValueError, tk.TclError):
+            return
+
+    def _on_voxel_video_rotation_z_change(self, value=None):
+        """Remember the independent 3D video Z-axis rotation amount."""
+        try:
+            degrees = int(round(float(value))) if value is not None else int(
+                self.voxel_video_rotation_z_var.get()
+            )
+            degrees = max(-360, min(360, degrees))
+            degrees = int((abs(degrees) + 15) // 30) * 30 * (1 if degrees >= 0 else -1)
+            self.voxel_video_rotation_z_var.set(degrees)
+            self.voxel_video_rotation_z_label_var.set(f"{degrees}°")
+            if getattr(self, "_active_generator_workspace", None) == "3d":
+                self._persist_voxel_preferences()
+        except (AttributeError, TypeError, ValueError, tk.TclError):
+            return
+
+    def _reset_3d_rotation_axes(self):
+        """Reset all three 3D video rotation axes and refresh persisted state."""
+        try:
+            self.voxel_video_rotation_x_var.set(0)
+            self.rotation_degrees_var.set(0)
+            self.voxel_video_rotation_z_var.set(0)
+            self._on_voxel_video_rotation_x_change("0")
+            self._on_rotation_change("0")
+            self._on_voxel_video_rotation_z_change("0")
+        except (AttributeError, tk.TclError, TypeError, ValueError):
+            return
 
     def _on_duration_change(self, _value=None):
         seconds = int(self.duration_var.get())
@@ -9841,8 +10789,21 @@ class RandomPixelGenerator:
         return DEFAULT_RANDOM_GENERATOR, None
 
     def _on_grayscale_change(self):
-        """Toggle a final luminance conversion for previews and all export paths."""
+        """Toggle grayscale independently for the selected workspace."""
         global GRAYSCALE_MODE_ENABLED, GRAYSCALE_COLOR_DEPTH
+        if getattr(self, "_active_generator_workspace", "random") == "3d":
+            GRAYSCALE_MODE_ENABLED = bool(self.grayscale_var.get())
+            try:
+                GRAYSCALE_COLOR_DEPTH = int(self.depth_var.get())
+            except (TypeError, ValueError):
+                GRAYSCALE_COLOR_DEPTH = 24
+            self._remember_workspace_visual_preferences("3d")
+            if (self.current_image_type == "3d" and getattr(self, "_voxel3d_scene", None)
+                    and not self._workspace_operation_busy()):
+                self._recolor_voxel3d_current_scene()
+            else:
+                self.status_var.set("3D grayscale preference saved for the next voxel render.")
+            return
         GRAYSCALE_MODE_ENABLED = bool(self.grayscale_var.get())
         self._remember_workspace_visual_preferences()
         try:
@@ -10033,6 +10994,573 @@ class RandomPixelGenerator:
             self._refresh_image_preview()
             state = "enabled (random 1–4 pixel heights)" if self.random_pixel_height_var.get() else "disabled (uniform heights)"
             self.status_var.set(f"Pixel height {state}.")
+
+    def _recolor_voxel3d_current_scene(self):
+        """Apply new 3D color depth/grayscale while preserving voxel positions."""
+        scene = getattr(self, "_voxel3d_scene", None)
+        if not isinstance(scene, dict) or self.current_image_type != "3d":
+            return False
+        try:
+            depth = int(self.depth_var.get())
+            if depth not in COLOR_DEPTH_OPTIONS:
+                raise ValueError("Unsupported 3D color depth.")
+            low_bit_palette = (
+                palette_for_depth(self.low_bit_palettes, depth) if depth <= 4 else None
+            )
+            recolored = recolor_voxel_scene(
+                scene,
+                color_depth=depth,
+                grayscale=bool(self.grayscale_var.get()),
+                rng=create_random_generator(DEFAULT_RANDOM_GENERATOR, None),
+                low_bit_palette=low_bit_palette,
+            )
+            self._voxel3d_scene = recolored
+            self._voxel3d_render_info = dict(getattr(self, "_voxel3d_render_info", {}) or {})
+            rendered = self._render_voxel3d_current()
+            if rendered:
+                self.current_depth = depth
+                self.current_color_count = int(recolored.get("occupied_voxels", 0))
+                self._save_workspace_render_state("3d")
+                self._update_image_status()
+                self.status_var.set(
+                    f"3D voxel colors updated: {depth}-bit"
+                    f"{' grayscale' if self.grayscale_var.get() else ' color'}; "
+                    "voxel positions and shape preserved."
+                )
+            return rendered
+        except Exception as exc:
+            self.status_var.set(f"Could not update 3D voxel colors: {exc}")
+            return False
+
+    def _persist_voxel_preferences(self):
+        """Persist 3D shape, voxel, backend and view controls."""
+        values = {
+            "object_shape": self.voxel_object_shape_var.get(),
+            "voxel_shape": self.voxel_pixel_shape_var.get(),
+            "voxel_size": int(self.voxel_size_var.get()),
+            "backend": self.voxel_backend_var.get(),
+            "screen_effect": self.voxel_screen_effect_var.get(),
+            "screen_shape": self.voxel_screen_shape_var.get(),
+            "video_rotation_degrees": int(
+                getattr(self, "_workspace_video_rotation_degrees", {}).get(
+                    "3d", self._voxel_preferences.get("video_rotation_degrees", 0)
+                )
+            ),
+            "video_rotation_x_degrees": int(
+                self.voxel_video_rotation_x_var.get()
+                if hasattr(self, "voxel_video_rotation_x_var")
+                else self._voxel_preferences.get("video_rotation_x_degrees", 0)
+            ),
+            "video_rotation_z_degrees": int(
+                self.voxel_video_rotation_z_var.get()
+                if hasattr(self, "voxel_video_rotation_z_var")
+                else self._voxel_preferences.get("video_rotation_z_degrees", 0)
+            ),
+            "video_random_scene_mode_version": 1,
+            "zoom_limit_version": 2,
+            **getattr(self, "_voxel3d_view_state", {}),
+        }
+        self._voxel_preferences = normalize_voxel_preferences(values)
+        try:
+            save_voxel_preferences(self._voxel_preferences, self.voxel_preferences_path)
+        except OSError as exc:
+            self.status_var.set(f"3D settings could not be saved: {exc}")
+
+    def _on_voxel3d_option_change(self, _event=None):
+        """Apply voxel shape/size and backend changes to the live 3D preview."""
+        try:
+            size = int(self.voxel_size_var.get())
+        except (TypeError, ValueError, tk.TclError):
+            size = 4
+        size = max(1, min(32, size))
+        self.voxel_size_var.set(size)
+        self.voxel_size_label_var.set(f"{size}×{size}×{size}")
+
+        scene = getattr(self, "_voxel3d_scene", None)
+        active_scene = (
+            getattr(self, "_active_generator_workspace", None) == "3d"
+            and getattr(self, "current_image_type", None) == "3d"
+            and isinstance(scene, dict)
+        )
+        old_preferences = getattr(self, "_voxel_preferences", {}) or {}
+        old_backend = old_preferences.get("backend", "Automatic")
+        new_voxel_shape = str(self.voxel_pixel_shape_var.get())
+        new_backend = str(self.voxel_backend_var.get())
+        size_changed = isinstance(scene, dict) and size != int(scene.get("voxel_size", size))
+        shape_changed = isinstance(scene, dict) and new_voxel_shape != scene.get("voxel_shape")
+        backend_changed = new_backend != old_backend
+        self._persist_voxel_preferences()
+
+        if self._workspace_operation_busy():
+            self.status_var.set("3D settings saved; the current operation must finish before they can be applied.")
+            return "break"
+
+        if active_scene:
+            if size_changed:
+                self.status_var.set(f"Rebuilding voxel scene at {size}×{size}×{size}...")
+                self.generate_3d_pixels()
+            elif shape_changed:
+                # Voxel geometry is unchanged; replace only the visible voxel
+                # primitive and immediately reproject the existing scene.
+                updated_scene = dict(scene)
+                updated_scene["voxel_shape"] = new_voxel_shape
+                self._voxel3d_scene = updated_scene
+                self.status_var.set(f"Applying {new_voxel_shape.lower()} voxels to the current scene...")
+                if self._render_voxel3d_current():
+                    self._save_workspace_render_state("3d")
+            elif backend_changed:
+                self.status_var.set(f"Updating 3D preview using {new_backend} backend...")
+                self._render_voxel3d_current()
+            else:
+                self.status_var.set("3D settings are up to date.")
+        else:
+            self.status_var.set("3D settings saved. Generate 3D Pixels to create the voxel object.")
+        return "break"
+
+    def _on_voxel3d_boundary_change(self, _event=None):
+        """Apply a changed invisible boundary to the existing 3D preview immediately."""
+        self._persist_voxel_preferences()
+        boundary = self.voxel_object_shape_var.get()
+        if self._workspace_operation_busy():
+            self.status_var.set(
+                f"{boundary} boundary selected; the current 3D operation must finish first."
+            )
+            return "break"
+        has_current_scene = (
+            getattr(self, "_active_generator_workspace", None) == "3d"
+            and getattr(self, "current_image_type", None) == "3d"
+            and isinstance(getattr(self, "_voxel3d_scene", None), dict)
+        )
+        if has_current_scene:
+            self.status_var.set(f"Applying {boundary.lower()} boundary to the current voxel scene...")
+            # Rebuild voxel positions inside the newly selected invisible
+            # boundary; generation runs on the existing background worker.
+            self.generate_3d_pixels()
+        else:
+            self.status_var.set(
+                f"{boundary} boundary selected. Generate 3D Pixels to create the voxel object."
+            )
+        return "break"
+
+    def generate_3d_pixels(self):
+        """Start a new sparse voxel scene inside the selected invisible boundary."""
+        if self._workspace_operation_busy():
+            return
+        try:
+            width = int(self.width_var.get())
+            height = int(self.height_var.get())
+            depth = int(self.depth_var.get())
+            voxel_size = int(self.voxel_size_var.get())
+            if width < 1 or height < 1 or width > IMAGE_MAX_SIDE or height > IMAGE_MAX_SIDE or width * height > IMAGE_MAX_PIXELS:
+                raise ValueError("The selected output resolution exceeds RPG Studio's image limits.")
+            if depth not in COLOR_DEPTH_OPTIONS:
+                raise ValueError("Choose a supported color depth: 1, 2, 4, 8, 16 or 24 bits.")
+            if voxel_size not in VOXEL_SIZE_OPTIONS:
+                raise ValueError("Voxel size must be between 1×1×1 and 32×32×32.")
+            object_shape = self.voxel_object_shape_var.get()
+            voxel_shape = self.voxel_pixel_shape_var.get()
+            backend = self.voxel_backend_var.get()
+            if object_shape not in VOXEL_OBJECT_SHAPES or voxel_shape not in VOXEL_PIXEL_SHAPES:
+                raise ValueError("Choose a valid 3D boundary and voxel shape.")
+            if backend not in ("Automatic", "OpenCL GPU", "CPU"):
+                raise ValueError("Choose Automatic, OpenCL GPU or CPU for 3D computation.")
+        except (TypeError, ValueError, tk.TclError) as exc:
+            messagebox.showerror("Invalid 3D settings", str(exc))
+            return
+
+        self._active_generator_workspace = "3d"
+        self._activate_color_depth_mode("3d")
+        self._activate_workspace_visual_preferences("3d")
+        self._update_workspace_navigation_state()
+        self._update_workspace_control_states(busy=True)
+        self.is_generating = True
+        self._set_action_buttons()
+        self.progress.pack_forget()
+        self._persist_voxel_preferences()
+        selected_generator, selected_seed = self._selected_random_settings()
+        low_bit_palette = (
+            palette_for_depth(self.low_bit_palettes, depth) if depth <= 4 else None
+        )
+        view_state = dict(self._voxel3d_view_state)
+        self.status_var.set(
+            f"Generating {object_shape.lower()} voxel object: {width} × {height}, "
+            f"{voxel_size}×{voxel_size}×{voxel_size} voxels, up to 50% occupancy..."
+        )
+        threading.Thread(
+            target=self._voxel3d_worker,
+            args=(
+                width, height, object_shape, voxel_shape, voxel_size, depth,
+                bool(self.grayscale_var.get()), backend, selected_generator,
+                selected_seed, low_bit_palette, view_state,
+            ),
+            daemon=True,
+        ).start()
+
+    def _voxel3d_worker(
+        self, width, height, object_shape, voxel_shape, voxel_size, depth,
+        grayscale, backend, random_generator, random_seed, low_bit_palette, view_state,
+    ):
+        """Generate and project voxels off the Tk UI thread."""
+        try:
+            # Warm the compiled cube rasterizer on this background worker so
+            # the first live switch from Sphere voxels to large Cube voxels
+            # never stalls the Tk event loop with a JIT compilation pause.
+            warm_up_cube_rasterizer()
+            rng = create_random_generator(random_generator, random_seed)
+            scene = generate_voxel_scene(
+                width, height, object_shape=object_shape, voxel_shape=voxel_shape,
+                voxel_size=voxel_size, color_depth=depth, grayscale=grayscale,
+                rng=rng, low_bit_palette=low_bit_palette,
+            )
+            if scene["occupied_voxels"] <= 0:
+                raise ValueError(
+                    "No whole voxel fits inside this object at the selected output resolution "
+                    "while respecting the 50% occupancy limit. Choose a smaller voxel size "
+                    "or a higher output resolution."
+                )
+            opencl_renderer = None
+            selected_backend = "CPU"
+            if backend != "CPU":
+                try:
+                    opencl_renderer = get_opencl_renderer()
+                    selected_backend = "GPU"
+                except Exception:
+                    if backend == "OpenCL GPU":
+                        raise
+            try:
+                image, render_info = render_voxel_scene(
+                    scene,
+                    rotation_x=view_state.get("rotation_x", 22.0),
+                    rotation_y=view_state.get("rotation_y", -28.0),
+                    rotation_z=view_state.get("rotation_z", 0.0),
+                    zoom=view_state.get("zoom", 1.0),
+                    pan_x=view_state.get("pan_x", 0.0),
+                    pan_y=view_state.get("pan_y", 0.0),
+                    backend=selected_backend,
+                    opencl_renderer=opencl_renderer,
+                    orientation_matrix=view_state.get("orientation_matrix"),
+                )
+            except Exception:
+                if backend != "Automatic" or selected_backend != "GPU":
+                    raise
+                image, render_info = render_voxel_scene(
+                    scene,
+                    rotation_x=view_state.get("rotation_x", 22.0),
+                    rotation_y=view_state.get("rotation_y", -28.0),
+                    rotation_z=view_state.get("rotation_z", 0.0),
+                    zoom=view_state.get("zoom", 1.0),
+                    pan_x=view_state.get("pan_x", 0.0),
+                    pan_y=view_state.get("pan_y", 0.0),
+                    backend="CPU", opencl_renderer=None,
+                    orientation_matrix=view_state.get("orientation_matrix"),
+                )
+                render_info["fallback_reason"] = "OpenCL unavailable or failed; used CPU projection."
+            view_state["zoom"] = float(render_info.get("zoom", view_state.get("zoom", 1.0)))
+            self.voxel3d_result_queue.put(("success", image, scene, view_state, render_info))
+        except Exception as exc:
+            self.voxel3d_result_queue.put(("error", str(exc)))
+
+    def _poll_voxel3d_result(self):
+        try:
+            result = self.voxel3d_result_queue.get_nowait()
+        except queue.Empty:
+            self.root.after(80, self._poll_voxel3d_result)
+            return
+        self.is_generating = False
+        self._set_action_buttons()
+        if result[0] == "error":
+            self.status_var.set("3D voxel generation failed.")
+            if getattr(self, "_active_generator_workspace", None) == "3d":
+                messagebox.showerror("3D generation failed", result[1])
+        else:
+            _, image, scene, view_state, render_info = result
+            try:
+                displayed_image = self._apply_voxel3d_appearance_to_image(image)
+            except Exception:
+                displayed_image = image
+            state = {
+                "base_image": image,
+                "image": displayed_image,
+                "current_depth": int(scene["color_depth"]),
+                "current_color_count": int(scene["occupied_voxels"]),
+                "current_image_type": "3d",
+                "current_fractal_type": DEFAULT_FRACTAL_TYPE,
+                "current_fractal_view_state": None,
+                "current_render_backend": render_info.get("backend"),
+                "current_render_device": None,
+                "current_numba_threads": None,
+                "current_render_seconds": None,
+                "current_backend_setup_seconds": None,
+                "current_render_reason": render_info.get("fallback_reason"),
+                "pixelated_preview_cache": None,
+                "pixel_width_seed": None,
+                "pixel_height_seed": None,
+                "cursor_rotation_operations": [],
+                "pixel_doubling_backend": None,
+                "cursor_rotation_backend": None,
+                "fractal_history": [],
+                "fractal_history_index": -1,
+                "voxel3d_scene": scene,
+                "voxel3d_view_state": dict(view_state),
+                "voxel3d_render_info": dict(render_info),
+            }
+            self._workspace_render_states["3d"] = state
+            self._voxel3d_scene = scene
+            self._voxel3d_view_state = dict(view_state)
+            self._voxel3d_render_info = dict(render_info)
+            selected_workspace = getattr(self, "_active_generator_workspace", "random")
+            self._sync_selected_workspace_preferences()
+            if selected_workspace == "3d":
+                self._restore_workspace_render_state("3d")
+                self._update_image_status()
+                self.status_var.set(
+                    f"3D {scene['object_shape'].lower()} generated: "
+                    f"{scene['occupied_voxels']:,} voxels, "
+                    f"{scene['occupancy_fraction']:.1%} occupancy, "
+                    f"{render_info.get('backend', 'CPU')} projection, "
+                    f"{render_info.get('rasterizer', 'Pillow CPU')} rasterization."
+                )
+                self.save_button.configure(state="normal")
+            else:
+                self.status_var.set(
+                    "3D voxel render completed and saved in its workspace; "
+                    f"the {selected_workspace} preview remains displayed."
+                )
+            self._update_workspace_control_states(busy=False)
+            self._update_random_video_resolution_restriction_ui(busy=False)
+        self.root.after(80, self._poll_voxel3d_result)
+
+    def _apply_voxel3d_appearance_to_image(self, source_image):
+        """Apply 3D screen effects and silhouettes while preserving RGBA transparency."""
+        return apply_voxel_appearance(
+            source_image,
+            screen_effect=getattr(self, "applied_voxel_screen_effect", "None"),
+            screen_shape=getattr(self, "applied_voxel_screen_shape", "Default"),
+        )
+
+    def _refresh_voxel3d_appearance(self, commit=True):
+        """Reapply the 3D appearance controls without rerendering voxel geometry."""
+        if self.current_image_type != "3d" or self.base_image is None:
+            return False
+        try:
+            displayed = self._apply_voxel3d_appearance_to_image(self.base_image)
+            render_info = getattr(self, "_voxel3d_render_info", {}) or {}
+            if render_info.get("interactive_preview"):
+                target_size = tuple(render_info.get("output_size", displayed.size))
+                if target_size != displayed.size:
+                    displayed = displayed.resize(target_size, Image.Resampling.NEAREST)
+            self.image = displayed
+            self.show_preview()
+            if commit:
+                self._save_workspace_render_state("3d")
+                if hasattr(self, "save_button"):
+                    self.save_button.configure(state="normal")
+            return True
+        except Exception as exc:
+            self.status_var.set(f"Could not apply 3D appearance: {exc}")
+            return False
+
+    def _render_voxel3d_current(self, commit=True, interactive_preview=False):
+        """Reproject voxels; use a reduced preview during mouse drags."""
+        scene = getattr(self, "_voxel3d_scene", None)
+        if not isinstance(scene, dict) or self.current_image_type != "3d":
+            return False
+        view = self._voxel3d_view_state
+        backend_choice = self.voxel_backend_var.get()
+        renderer = None
+        selected_backend = "CPU"
+        if not interactive_preview and backend_choice != "CPU":
+            try:
+                renderer = get_opencl_renderer()
+                selected_backend = "GPU"
+            except Exception:
+                if backend_choice == "OpenCL GPU":
+                    self.status_var.set("OpenCL GPU is unavailable; choose Automatic or CPU.")
+                    return False
+        try:
+            image, info = render_voxel_scene(
+                scene,
+                rotation_x=view["rotation_x"], rotation_y=view["rotation_y"],
+                rotation_z=view["rotation_z"], zoom=view["zoom"],
+                pan_x=view["pan_x"], pan_y=view["pan_y"],
+                backend=selected_backend, opencl_renderer=renderer,
+                orientation_matrix=view.get("orientation_matrix"),
+                interactive_preview=interactive_preview,
+            )
+        except Exception as exc:
+            if backend_choice == "Automatic" and selected_backend == "GPU":
+                image, info = render_voxel_scene(
+                    scene,
+                    rotation_x=view["rotation_x"], rotation_y=view["rotation_y"],
+                    rotation_z=view["rotation_z"], zoom=view["zoom"],
+                    pan_x=view["pan_x"], pan_y=view["pan_y"], backend="CPU",
+                    orientation_matrix=view.get("orientation_matrix"),
+                    interactive_preview=interactive_preview,
+                )
+                info["fallback_reason"] = str(exc)
+            else:
+                self.status_var.set(f"3D preview update failed: {exc}")
+                return False
+        self.base_image = image  # Unmodified transparent voxel raster for future appearance changes.
+        self._voxel3d_view_state["zoom"] = float(info.get("zoom", self._voxel3d_view_state["zoom"]))
+        self._voxel3d_render_info = dict(info)
+        if not self._refresh_voxel3d_appearance(commit=False):
+            return False
+        if commit:
+            self._save_workspace_render_state("3d")
+            self._persist_voxel_preferences()
+        return True
+
+    def _commit_voxel3d_view(self):
+        """Persist a completed pan/rotation gesture once, not on each motion event."""
+        self._save_workspace_render_state("3d")
+        self._persist_voxel_preferences()
+
+    def _on_voxel3d_pan_start(self, event):
+        # Button-1 is pan only. Clear any stale Button-3 or 2D drag state first.
+        self._voxel3d_rotation_drag = None
+        self._cursor_rotation_drag = None
+        self._pan_drag = None
+        self._voxel3d_pan_drag = None
+        if self._voxel3d_scene is None or self._preview_coordinates(event.x, event.y) is None:
+            return "break"
+        if self._workspace_operation_busy():
+            return "break"
+        left, top, display_width, display_height = self.preview_bounds
+        image_width, image_height = self.image.size
+        scale = min(display_width / max(1, image_width), display_height / max(1, image_height))
+        self._voxel3d_pan_drag = {
+            "start_x": int(event.x), "start_y": int(event.y),
+            "base_pan_x": float(self._voxel3d_view_state["pan_x"]),
+            "base_pan_y": float(self._voxel3d_view_state["pan_y"]),
+            "scale": max(scale, 1e-9),
+        }
+        self.canvas.configure(cursor="fleur")
+        return "break"
+
+    def _on_voxel3d_pan_motion(self, event):
+        drag = self._voxel3d_pan_drag
+        if drag is None:
+            return "break"
+        self._voxel3d_view_state["pan_x"] = drag["base_pan_x"] + (int(event.x) - drag["start_x"]) / drag["scale"]
+        self._voxel3d_view_state["pan_y"] = drag["base_pan_y"] + (int(event.y) - drag["start_y"]) / drag["scale"]
+        self._render_voxel3d_current(commit=False, interactive_preview=True)
+        return "break"
+
+    def _on_voxel3d_pan_end(self, event):
+        if self._voxel3d_pan_drag is None:
+            return "break"
+        # Capture the release coordinate in case Tk did not send a final motion.
+        self._on_voxel3d_pan_motion(event)
+        self._voxel3d_pan_drag = None
+        self.canvas.configure(cursor="")
+        # Restore the complete voxel cloud and final output resolution once.
+        self._render_voxel3d_current(commit=True, interactive_preview=False)
+        return "break"
+
+    def _on_voxel3d_rotation_start(self, event):
+        """Start one deterministic world-axis rotation gesture."""
+        self._voxel3d_pan_drag = None
+        self._pan_drag = None
+        self._cursor_rotation_drag = None
+        self._voxel3d_rotation_drag = None
+        if self._voxel3d_scene is None or self._preview_coordinates(event.x, event.y) is None:
+            return "break"
+        if self._workspace_operation_busy():
+            return "break"
+        base_matrix = view_orientation_matrix(self._voxel3d_view_state)
+        self._voxel3d_rotation_drag = {
+            "start_x": int(event.x),
+            "start_y": int(event.y),
+            "base": dict(self._voxel3d_view_state),
+            "base_matrix": base_matrix,
+            "axis": None,
+            "z_reference_vector": None,
+        }
+        self.canvas.configure(cursor="crosshair")
+        return "break"
+
+    def _on_voxel3d_rotation_motion(self, event):
+        drag = self._voxel3d_rotation_drag
+        if drag is None:
+            return "break"
+        dx = int(event.x) - drag["start_x"]
+        dy = int(event.y) - drag["start_y"]
+
+        # Wait for a stable 20px direction vector. A single gesture is then
+        # locked to one axis until release; it is never reclassified mid-drag.
+        if drag.get("axis") is None:
+            selected_axis = classify_rotation_axis(
+                dx, dy, minimum_drag=20.0, diagonal_ratio=0.65
+            )
+            if selected_axis is None:
+                return "break"
+            drag["axis"] = selected_axis
+            if selected_axis == "Z":
+                length = math.hypot(dx, dy)
+                drag["z_reference_vector"] = (dx / length, dy / length)
+
+        axis = drag["axis"]
+        speed = 0.6
+        if axis == "Y":
+            angle = dx * speed
+        elif axis == "X":
+            angle = dy * speed
+        else:
+            ref_x, ref_y = drag["z_reference_vector"]
+            angle = (dx * ref_x + dy * ref_y) * speed
+
+        # Pre-multiply the delta so X/Y/Z refer to fixed world axes rather
+        # than changing local Euler axes after successive rotations.
+        orientation = apply_world_axis_rotation(
+            drag["base_matrix"], axis, angle
+        )
+        view = dict(drag["base"])
+        view["orientation_matrix"] = orientation.tolist()
+        view["rotation_x"], view["rotation_y"], view["rotation_z"] = (
+            orientation_matrix_to_euler(orientation)
+        )
+        self._voxel3d_view_state = view
+        self._render_voxel3d_current(commit=False, interactive_preview=True)
+        self.status_var.set(f"3D object rotation: world {axis}-axis (locked for this drag)")
+        return "break"
+
+    def _on_voxel3d_rotation_end(self, event):
+        if self._voxel3d_rotation_drag is None:
+            return "break"
+        self._on_voxel3d_rotation_motion(event)
+        self._voxel3d_rotation_drag = None
+        self.canvas.configure(cursor="")
+        # Mouse-up is the quality boundary: render all voxels at full resolution.
+        self._render_voxel3d_current(commit=True, interactive_preview=False)
+        return "break"
+
+    def _zoom_voxel3d(self, x, y, factor):
+        if self._voxel3d_scene is None or self._workspace_operation_busy():
+            return "break"
+        if self._preview_coordinates(x, y) is None:
+            return "break"
+        # The rotated boundary and projected voxel footprint determine the
+        # true full-frame zoom ceiling, not just the unrotated side length.
+        view = self._voxel3d_view_state
+        maximum_zoom = maximum_zoom_for_scene(
+            self._voxel3d_scene,
+            view["rotation_x"], view["rotation_y"], view["rotation_z"],
+            orientation_matrix=view.get("orientation_matrix"),
+        )
+        view["zoom"] = max(
+            0.05, min(maximum_zoom, view["zoom"] * factor)
+        )
+        self._render_voxel3d_current()
+        return "break"
+
+    def _on_3d_voxel_mousewheel(self, event):
+        delta = int(getattr(event, "delta", 0))
+        if delta == 0:
+            return "break"
+        steps = max(0.25, min(4.0, abs(delta) / 120.0))
+        factor = 1.1 ** steps if delta > 0 else 1.0 / (1.1 ** steps)
+        return self._zoom_voxel3d(event.x, event.y, factor)
 
     def generate_image(self):
         """Generate a random source image using the current controls."""
@@ -10374,12 +11902,18 @@ class RandomPixelGenerator:
                 )
                 if hasattr(self, "workspace_subtitle_label"):
                     if self.image is None:
-                        action = "Generate Fractal" if selected_workspace == "fractal" else "Generate Pixels"
+                        action = {
+                            "random": "Generate Pixels",
+                            "fractal": "Generate Fractal",
+                            "3d": "Generate 3D Pixels",
+                        }.get(selected_workspace, "Generate Pixels")
                         self.workspace_subtitle_label.configure(
                             text=f"No {selected_workspace.title()} render yet · use {action} to create content"
                         )
                     else:
-                        label = "Fractal" if selected_workspace == "fractal" else "Pixel"
+                        label = {"random": "Pixel", "fractal": "Fractal", "3d": "3D voxel"}.get(
+                            selected_workspace, "Pixel"
+                        )
                         self.workspace_subtitle_label.configure(
                             text=f"Last {label} render restored · ready to continue"
                         )
@@ -10387,7 +11921,166 @@ class RandomPixelGenerator:
 
         self.root.after(60, self._poll_image_result)
 
+    def _export_voxel_video(self):
+        """Start the shared H.264/H.265 MP4 workflow for the current 3D scene."""
+        if (self.is_generating or self.is_exporting_video or self.is_exporting_gif
+                or self.is_batch_generating or self.is_exporting_animation):
+            return
+        scene = getattr(self, "_voxel3d_scene", None)
+        if not isinstance(scene, dict):
+            messagebox.showinfo(
+                "Generate a 3D object first",
+                "Generate a Sphere, Cube or Pyramid in 3D Pixel Generation before exporting a video.",
+            )
+            return
+        try:
+            width, height = (int(value) for value in scene["output_size"])
+            duration_seconds = int(self.duration_var.get())
+            fps = int(self._get_selected_fps())
+            rotation_degrees = int(self.rotation_degrees_var.get())
+            preferences = getattr(self, "_voxel_preferences", {}) or {}
+            rotation_x_var = getattr(self, "voxel_video_rotation_x_var", None)
+            rotation_z_var = getattr(self, "voxel_video_rotation_z_var", None)
+            rotation_x_degrees = int(
+                rotation_x_var.get() if rotation_x_var is not None
+                else preferences.get("video_rotation_x_degrees", 0)
+            )
+            rotation_z_degrees = int(
+                rotation_z_var.get() if rotation_z_var is not None
+                else preferences.get("video_rotation_z_degrees", 0)
+            )
+            rotation_direction = str(self.rotation_direction_var.get())
+            video_codec = str(self.video_codec_var.get())
+            voxel_backend = str(self.voxel_backend_var.get())
+            encoder_mode = str(self.rendering_mode_var.get())
+            if not VIDEO_MIN_SECONDS <= duration_seconds <= VIDEO_MAX_SECONDS:
+                raise ValueError("Video duration must be between 1 and 60 seconds.")
+            if fps not in VIDEO_FPS_OPTIONS:
+                raise ValueError("Frame rate must be 30, 60 or 120 FPS.")
+            if not -360 <= rotation_degrees <= 360:
+                raise ValueError("Object Y rotation must be between -360 and 360 degrees.")
+            if not -360 <= rotation_x_degrees <= 360:
+                raise ValueError("Object X rotation must be between -360 and 360 degrees.")
+            if not -360 <= rotation_z_degrees <= 360:
+                raise ValueError("Object Z rotation must be between -360 and 360 degrees.")
+            if rotation_direction not in ("Clockwise", "Counterclockwise"):
+                raise ValueError("Choose a valid object rotation direction.")
+            if voxel_backend not in ("Automatic", "OpenCL GPU", "CPU"):
+                raise ValueError("Choose Automatic, OpenCL GPU or CPU for 3D rendering.")
+            if encoder_mode not in ("Automatic", "CPU", "GPU"):
+                raise ValueError("Choose Automatic, CPU or GPU for video encoding.")
+            validate_video_dimensions(width, height, video_codec)
+        except (KeyError, TypeError, ValueError, tk.TclError) as exc:
+            messagebox.showerror("Invalid 3D video settings", str(exc))
+            return
+
+        bitrate_kbps = _video_bitrate_for_resolution(
+            width, height, VIDEO_DEFAULT_BITRATE_KBPS
+        )
+        default_name, export_number = next_export_filename("3d", ".mp4")
+        output_path = filedialog.asksaveasfilename(
+            title=f"Export 3D {video_codec} video",
+            initialfile=default_name,
+            defaultextension=".mp4",
+            filetypes=[("MP4 video (H.264 / H.265)", "*.mp4")],
+        )
+        if not output_path:
+            return
+        save_export_sequence_number(export_number)
+
+        scene_snapshot = dict(scene)
+        for key in ("positions", "colors", "low_bit_palette"):
+            value = scene_snapshot.get(key)
+            if isinstance(value, np.ndarray):
+                scene_snapshot[key] = np.ascontiguousarray(value).copy()
+        view_state = dict(getattr(self, "_voxel3d_view_state", {}) or {})
+        orientation = view_state.get("orientation_matrix")
+        if orientation is not None:
+            view_state["orientation_matrix"] = np.asarray(orientation, dtype=np.float32).copy()
+        screen_effect = str(getattr(self, "applied_voxel_screen_effect", "None"))
+        screen_shape = str(getattr(self, "applied_voxel_screen_shape", "Default"))
+        total_frames = duration_seconds * fps
+
+        self.is_exporting_video = True
+        video_cancel_control = VideoExportControl()
+        self.active_video_export_control = video_cancel_control
+        self._set_action_buttons()
+        self.current_video_fps = fps
+        self.current_video_frames = total_frames
+        self.current_video_duration = duration_seconds
+        self.current_video_codec = video_codec
+        self.current_video_bitrate_kbps = bitrate_kbps
+        self.current_video_quality_mode = False
+        self.progress.configure(maximum=total_frames, value=0)
+        self.progress.pack(fill="x", padx=12, pady=(0, 5))
+        self.status_var.set(
+            f"Exporting 3D {scene.get('object_shape', 'voxel').lower()} video: "
+            f"{width} × {height}, {duration_seconds}s at {fps} FPS, "
+            f"fresh random 3D scene per frame, rotations X/Y/Z: "
+            f"{rotation_x_degrees}° / {rotation_degrees}° / {rotation_z_degrees}° "
+            f"({rotation_direction.lower()}), "
+            f"{video_codec}, {bitrate_kbps // 1000} Mbit/s..."
+        )
+        threading.Thread(
+            target=self._voxel_video_worker,
+            args=(
+                output_path, scene_snapshot, view_state, duration_seconds, fps,
+                bitrate_kbps, rotation_degrees, rotation_direction,
+                voxel_backend, encoder_mode, video_codec, video_cancel_control,
+                screen_effect, screen_shape, rotation_x_degrees, rotation_z_degrees,
+            ),
+            daemon=True,
+        ).start()
+
+    def _voxel_video_worker(
+        self, output_path, scene, view_state, duration_seconds, fps,
+        bitrate_kbps, rotation_degrees, rotation_direction, voxel_backend,
+        encoder_mode, video_codec, cancel_control, screen_effect, screen_shape,
+        rotation_x_degrees=0, rotation_z_degrees=0,
+    ):
+        """Render and encode 3D MP4 frames on a worker thread."""
+        try:
+            def report_progress(frame_number):
+                self.video_queue.put(("progress", frame_number))
+
+            video_info = encode_voxel_rotation_video(
+                output_path,
+                scene,
+                view_state,
+                duration_seconds=duration_seconds,
+                fps=fps,
+                bitrate_kbps=bitrate_kbps,
+                rotation_degrees=rotation_degrees,
+                rotation_direction=rotation_direction,
+                voxel_backend=voxel_backend,
+                encoder_mode=encoder_mode,
+                video_codec=video_codec,
+                cancel_control=cancel_control,
+                screen_effect=screen_effect,
+                screen_shape=screen_shape,
+                progress_callback=report_progress,
+                rotation_x_degrees=rotation_x_degrees,
+                rotation_z_degrees=rotation_z_degrees,
+            )
+            if cancel_control is not None:
+                cancel_control.check()
+            self.video_queue.put(("success", output_path, video_info))
+        except VideoExportCancelled:
+            removed, cleanup_error = _remove_incomplete_video_file(output_path)
+            self.video_queue.put(("cancelled", output_path, removed, cleanup_error))
+        except Exception as exc:
+            if cancel_control is not None and cancel_control.cancelled:
+                removed, cleanup_error = _remove_incomplete_video_file(output_path)
+                self.video_queue.put(("cancelled", output_path, removed, cleanup_error))
+            else:
+                self.video_queue.put(("error", str(exc)))
+
     def export_video(self):
+        if (
+            getattr(self, "_active_generator_workspace", None) == "3d"
+            or getattr(self, "current_image_type", None) == "3d"
+        ):
+            return self._export_voxel_video()
         if (self.is_generating or self.is_exporting_video or self.is_exporting_gif
                 or self.is_batch_generating or self.is_exporting_animation):
             return
@@ -10540,6 +12233,9 @@ class RandomPixelGenerator:
 
     def export_gif(self):
         """Export a preset-resolution animated GIF at the selected frame rate."""
+        if getattr(self, "current_image_type", None) == "3d":
+            messagebox.showinfo("3D GIF export", "3D voxel GIF export is not part of this first 3D workspace build. Save the transparent PNG instead.")
+            return
         if (self.is_generating or self.is_exporting_video or self.is_exporting_gif
                 or self.is_batch_generating or self.is_exporting_animation):
             return
@@ -11125,21 +12821,31 @@ class RandomPixelGenerator:
         refresh()
 
     def reset_low_bit_palettes(self):
-        self.low_bit_palettes = {1: {"name": "Black & White", "colors": [ImageColor.getrgb(c) for c in LOW_BIT_PALETTE_PRESETS["Black & White"][1]]}}
+        """Restore low-bit palettes without changing the active workspace."""
+        self.low_bit_palettes = {
+            1: {
+                "name": "Black & White",
+                "colors": [ImageColor.getrgb(c) for c in LOW_BIT_PALETTE_PRESETS["Black & White"][1]],
+            }
+        }
         save_low_bit_palettes(self.low_bit_palettes, self.low_bit_palettes_path)
         self.status_var.set("Low-bit palettes reset to defaults.")
-        self.generate_image()
+        self._refresh_after_low_bit_palette_apply()
 
     def _refresh_after_low_bit_palette_apply(self):
         """Refresh the active image while preserving the current generator mode."""
-        if self.current_image_type == "fractal":
-            view_state = self.current_fractal_view_state
+        image_type = getattr(self, "current_image_type", "random")
+        if image_type == "3d":
+            # Low-bit palette edits in 3D recolor the existing voxel cloud in
+            # place. Do not route through generate_image(), which would switch
+            # the active workspace back to Random Pixel and replace its preview.
+            return self._recolor_voxel3d_current_scene()
+        if image_type == "fractal":
+            view_state = getattr(self, "current_fractal_view_state", None)
             if isinstance(view_state, dict):
-                self._render_fractal_view(view_state)
-            else:
-                self.generate_fractal()
-        else:
-            self.generate_image()
+                return self._render_fractal_view(view_state)
+            return self.generate_fractal()
+        return self.generate_image()
 
     def open_low_bit_palette_editor(self):
         window = tk.Toplevel(self.root)
@@ -11167,7 +12873,7 @@ class RandomPixelGenerator:
         preset_combo.grid(row=0, column=3, sticky="w", padx=(0, 10))
         palette_frame = ttk.Frame(window, padding=10)
         palette_frame.grid(row=1, column=0, columnspan=4, sticky="nsew")
-        ttk.Label(window, text="Click a color swatch to edit it. Colors are applied automatically to random images, fractals, GIFs and random video exports for 1/2/4-bit modes.", wraplength=530).grid(row=2, column=0, columnspan=4, padx=10, pady=5, sticky="w")
+        ttk.Label(window, text="Click a color swatch to edit it. Colors are applied to Random Pixel, Fractal and 3D voxel generation in 1/2/4-bit modes; GIF and video exports reuse the matching palette where supported.", wraplength=530).grid(row=2, column=0, columnspan=4, padx=10, pady=5, sticky="w")
         ttk.Label(window, text="Save palette name:").grid(row=3, column=0, padx=10, sticky="w")
         name_entry = ttk.Entry(window, textvariable=name_var, width=24)
         name_entry.grid(row=3, column=1, sticky="w")
@@ -12140,7 +13846,13 @@ class RandomPixelGenerator:
 
     def _current_video_export_restriction_message(self):
         """Return the reason standard video export is unavailable, if any."""
-        if getattr(self, "current_image_type", "random") == "fractal":
+        workspace = getattr(self, "_active_generator_workspace", None)
+        current_type = getattr(self, "current_image_type", "random")
+        if workspace == "3d" or current_type == "3d":
+            if not isinstance(getattr(self, "_voxel3d_scene", None), dict):
+                return "Generate a 3D voxel object before exporting a video."
+            return None
+        if workspace == "fractal" or current_type == "fractal":
             return (
                 "Export Video is disabled in Fractal Render mode because it would "
                 "only repeat a static fractal image. For animated fractal videos, "
@@ -12173,6 +13885,8 @@ class RandomPixelGenerator:
                 or self.is_batch_generating or self.is_exporting_animation)
         self.generate_button.configure(state="disabled" if busy else "normal")
         self.fractal_button.configure(state="disabled" if busy else "normal")
+        if hasattr(self, "voxel3d_button"):
+            self.voxel3d_button.configure(state="disabled" if busy else "normal")
         self.fractal_type_combo.configure(state="disabled" if busy else "readonly")
         self.rendering_mode_combo.configure(state="disabled" if busy else "readonly")
         if hasattr(self, "reset_view_button"):
@@ -12183,7 +13897,10 @@ class RandomPixelGenerator:
         export_active = bool(self.is_exporting_video or self.is_exporting_animation)
         if export_active:
             if not self.cancel_video_button.winfo_manager():
-                self.cancel_video_button.pack(side="left", padx=6, before=self.gif_button)
+                if self.gif_button.winfo_manager():
+                    self.cancel_video_button.pack(side="left", padx=6, before=self.gif_button)
+                else:
+                    self.cancel_video_button.pack(side="left", padx=6)
             cancelling = bool(
                 self.active_video_export_control is not None
                 and self.active_video_export_control.cancelled
@@ -12200,7 +13917,20 @@ class RandomPixelGenerator:
         self.duration_scale.configure(state="disabled" if busy else "normal")
         self.fps_scale.configure(state="disabled" if busy else "normal")
         self.rotation_scale.configure(state="disabled" if busy else "normal")
-        self.rotation_direction_combo.configure(state="disabled" if busy else "readonly")
+        for axis_scale_name in ("rotation_x_scale", "rotation_z_scale"):
+            axis_scale = getattr(self, axis_scale_name, None)
+            if axis_scale is not None:
+                axis_scale.configure(
+                    state=("disabled" if busy or getattr(self, "_active_generator_workspace", "random") != "3d" else "normal")
+                )
+        direction_state = "disabled" if busy else "readonly"
+        self.rotation_direction_combo.configure(state=direction_state)
+        rotation_3d_combo = getattr(self, "rotation_3d_direction_combo", None)
+        if rotation_3d_combo is not None:
+            rotation_3d_combo.configure(state=direction_state)
+        rotation_3d_reset = getattr(self, "rotation_3d_reset_button", None)
+        if rotation_3d_reset is not None:
+            rotation_3d_reset.configure(state="disabled" if busy else "normal")
         self.gif_duration_scale.configure(state="disabled" if busy else "normal")
         self.gif_resolution_combo.configure(state="disabled" if busy else "readonly")
         self.resolution_combo.configure(state="disabled" if busy else "readonly")
@@ -12208,6 +13938,13 @@ class RandomPixelGenerator:
         self.depth_combo.configure(state="disabled" if busy else "readonly")
         if hasattr(self, "grayscale_check"):
             self.grayscale_check.configure(state="disabled" if busy else "normal")
+        for control_name in (
+            "voxel_object_shape_combo", "voxel_pixel_shape_combo",
+            "voxel_size_combo", "voxel_backend_combo",
+        ):
+            control = getattr(self, control_name, None)
+            if control is not None:
+                control.configure(state="disabled" if busy else "readonly")
         for control_name in (
             "pixel_width_check", "pixel_height_check", "pixel_probability_button"
         ):
@@ -12252,7 +13989,10 @@ class RandomPixelGenerator:
             if preview_size == self.image.size
             else self.image.resize(preview_size, Image.Resampling.NEAREST)
         )
-        if preview.mode != "RGB":
+        if preview.mode == "RGBA":
+            background = Image.new("RGBA", preview.size, self.preview_canvas_bg)
+            preview = Image.alpha_composite(background, preview).convert("RGB")
+        elif preview.mode != "RGB":
             preview = preview.convert("RGB")
         self.preview_photo = ImageTk.PhotoImage(preview)
         self.canvas.delete("all")
@@ -12288,7 +14028,10 @@ class RandomPixelGenerator:
 
         try:
             save_export_sequence_number(export_number)
-            self.image.save(filename, "PNG", optimize=False)
+            image_to_save = self.image
+            if getattr(self, "current_image_type", None) == "3d":
+                image_to_save = composite_voxel_png_on_black(self.image)
+            image_to_save.save(filename, "PNG", optimize=False)
             self.status_var.set(f"Saved PNG: {filename}")
         except Exception as exc:
             messagebox.showerror("Save failed", str(exc))
