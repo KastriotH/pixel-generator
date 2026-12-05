@@ -1,4 +1,12 @@
-# RPG Studio — Dark Studio Interface (V1.7.8)
+# RPG Studio — Dark Studio Interface (V1.7.12)
+
+## V1.7.12 — Consistent preview size between workspaces
+
+- Pixel and Fractal now reserve the same one-line interaction-help footer space. Switching modes no longer hides the footer, changes the central canvas height, or triggers a different aspect-aware window width.
+- The footer text changes to match the selected workspace: Pixel explains pixel doubling and image interactions; Fractal explains zoom, pan, and rotation.
+- The shared preview canvas and main window retain the same geometry when switching between Pixel and Fractal. Both workspaces continue to restore their own cached render.
+- Added GUI regression checks for equal root-window size, canvas size, and displayed preview bounds across repeated switches using same-aspect cached images.
+
 
 ### Independent grayscale and pixel-doubling preferences (2026-12-04)
 
@@ -283,3 +291,24 @@ The main window now opens using 95% of the monitor’s usable work area in both 
 - Random-only pixel width/height probability controls are disabled in Fractal mode; the fractal-family selector is disabled in Random Pixel mode.
 - Generate Pixels and Generate Fractal remain explicit content-generation actions in the central workspace.
 - Regression coverage verifies that navigation preserves the displayed image and does not invoke the generation worker.
+
+
+## V1.7.9 — Workspace navigation and layout correction
+
+- Increased the left navigation rail width using the actual Tk font metrics so Pixel Generator, Fractal Generator, and Animation Studio labels remain fully visible at Windows display-scaling settings.
+- Left navigation now switches the visible workspace controls and the single primary Generate action. It does not generate or replace preview content.
+- Pixel-specific random width/height controls are shown only in the Pixel workspace; fractal-family and Reset Fractal View controls are shown only in the Fractal workspace. Shared output and appearance controls remain available in both.
+- Switching workspaces preserves the current preview and each workspace's independent settings.
+
+## V1.7.10 — Workspace switching during active operations
+
+- Pixel Generator and Fractal Generator navigation buttons remain usable while a render or export is in progress. Clicking either button immediately changes the visible workspace instead of silently doing nothing.
+- Switching workspaces during an active operation does not interrupt or replace that operation, and it does not trigger a new generation.
+- Since image processing uses shared grayscale and color-depth globals, the selected workspace's independent color-depth, grayscale, and pixel-doubling settings are applied as soon as the current render/export completes. The controls remain disabled until then.
+- Repeated navigation clicks during a long operation are supported; the most recently selected workspace receives its settings when the application becomes idle.
+- Added a Tk GUI regression test that invokes the actual navigation buttons while the startup render is active, verifies immediate view switching, checks that settings are deferred safely, and confirms the existing preview is preserved.
+
+
+## V1.7.11 — Independent Pixel and Fractal render previews
+
+Random Pixel and Fractal now retain separate in-memory render states. Switching workspaces restores that generator's own last rendered image rather than showing the most recently rendered image from the other generator. Each cached state includes its source image, processed preview, render metadata, and relevant Fractal view/history and cursor-rotation state. A render that finishes after switching away is saved under its originating workspace and does not replace the preview currently being viewed. Switching remains navigation-only and does not trigger another render.

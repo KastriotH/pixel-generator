@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 
 echo ==============================================
-echo Pixel Generator - H.264 / H.265 + OpenCL + NVENC Edition
+echo RPG Studio - Dark Studio Interface - H.264 / H.265 + OpenCL + NVENC
 echo ==============================================
 
 where py >nul 2>nul

@@ -1,5 +1,7 @@
-RPG Studio — Dark Studio Interface (V1.7.8)
+RPG Studio — Dark Studio Interface (V1.7.12)
 =========================================
+
+Workspace preview geometry update (2026-12-05): Pixel and Fractal keep the same preview canvas height by reserving a one-line interaction-help footer in both modes. The footer text changes per workspace without hiding the widget or resizing the main window; the displayed preview bounds remain identical for same-aspect cached images.
 
 Random Pixel Generator and Fractal Generator also retain independent Grayscale and Pixel doubling settings in `workspace_visual_preferences.json`; each restores its own last-used values when switching workspaces and after restarting the app.
 
@@ -22,7 +24,7 @@ Features
 - Theme changes apply immediately without restarting the application; Nord Dark is the default
 - Selected theme is remembered between launches in a separate per-user theme_preference.json settings file
 - Themed ttk controls, menus, classic Tk sliders, preview canvas and About hyperlink follow the active palette
-- Themes menu is positioned immediately to the left of About at the far-right side of the application menu bar; About remains the rightmost menu and displays: Pixel Generator V1.7.8
+- Themes menu is positioned immediately to the left of About at the far-right side of the application menu bar; About remains the rightmost menu and displays: Pixel Generator V1.7.12
 - The About window includes a clickable GitHub project link that opens https://github.com/KastriotH/pixel-generator in the default web browser
 - Default image size: 1920 × 1080
 - Default Random Pixel color depth: 1 bit (pure black and pure white); default Fractal color depth: 24-bit full RGB
@@ -692,3 +694,10 @@ V1.7.5 aspect-aware preview workspace: Main window keeps its 95% monitor-height 
 
 
 Workspace navigation update (V1.7.8): The left Pixel Generator and Fractal Generator buttons now only switch workspaces and restore each mode's saved settings. They preserve the existing preview and never generate content. Use the central Generate Pixels or Generate Fractal button to create new content.
+
+
+Workspace navigation correction (V1.7.9): The left navigation rail now sizes itself from the actual button label font widths to avoid clipped text. Pixel Generator and Fractal Generator now switch the visible workspace controls and show only that workspace's Generate action. Switching workspaces preserves the current preview and does not generate new content.
+
+Workspace switching during active operations (V1.7.10): Pixel Generator and Fractal Generator navigation remains usable while rendering or exporting. Switching immediately updates the workspace view, but does not cancel, replace, or start content generation. Because the render pipeline uses shared grayscale and color-depth globals, the selected workspace's independent settings are applied after the running operation completes. The latest selected workspace wins if navigation is used repeatedly while busy.
+
+Independent workspace render previews (V1.7.11): Random Pixel and Fractal keep separate in-memory render states. Switching workspaces restores that generator's own last rendered image, metadata, and Fractal exploration state. If a render completes after navigating away, it is saved to the originating workspace and does not replace the currently displayed workspace's preview. Switching workspaces remains navigation-only and never starts a render.

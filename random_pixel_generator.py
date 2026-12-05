@@ -16,7 +16,7 @@ import threading
 import time
 import tkinter as tk
 import webbrowser
-from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
+from tkinter import colorchooser, filedialog, font as tkfont, messagebox, simpledialog, ttk
 
 import imageio_ffmpeg
 import numba
@@ -7449,6 +7449,11 @@ class RandomPixelGenerator:
         self.current_depth = None
         self.current_color_count = None
         self.current_image_type = "random"
+        # Keep one in-memory render/preview state per generator.  The canvas is
+        # shared by the UI, but the underlying Pixel and Fractal images are not.
+        # A workspace switch restores the matching state instead of showing the
+        # most recently rendered image from whichever generator ran last.
+        self._workspace_render_states = {"random": None, "fractal": None}
         self.current_fractal_type = DEFAULT_FRACTAL_TYPE
         self.current_fractal_view_state = None
         self.current_numba_threads = None
@@ -7549,9 +7554,27 @@ class RandomPixelGenerator:
         studio_shell = ttk.Frame(root, padding=(14, 10, 14, 4))
         studio_shell.pack(fill="both", expand=True)
 
-        # Left workspace rail.
+        # Left workspace rail. Measure the longest navigation label in the
+        # actual Tk font so it remains fully visible at Windows display scaling
+        # levels instead of relying on a fixed, too-narrow pixel width.
+        try:
+            navigation_font = tkfont.Font(
+                root=root, family="Segoe UI", size=9, weight="bold"
+            )
+            navigation_labels = (
+                "▦  Pixel Generator",
+                "✧  Fractal Generator",
+                "◷  Animation Studio",
+            )
+            longest_navigation_label = max(
+                navigation_font.measure(label) for label in navigation_labels
+            )
+            workspace_rail_width = max(224, longest_navigation_label + 62)
+        except (tk.TclError, TypeError, ValueError):
+            workspace_rail_width = 224
         self.workspace_rail = ttk.Frame(
-            studio_shell, padding=(12, 14), width=174, style="StudioSidebar.TFrame"
+            studio_shell, padding=(12, 14), width=workspace_rail_width,
+            style="StudioSidebar.TFrame"
         )
         self.workspace_rail.pack(side="left", fill="y", padx=(0, 12))
         self.workspace_rail.pack_propagate(False)
@@ -7659,9 +7682,18 @@ class RandomPixelGenerator:
             pixel_card, text="1×1                                      32×32",
             style="StudioCardMuted.TLabel",
         ).pack(fill="x")
-        ttk.Separator(pixel_card).pack(fill="x", pady=(10, 8))
-        ttk.Label(pixel_card, text="Random pixel dimensions", style="StudioField.TLabel").pack(anchor="w")
-        dimension_checks = ttk.Frame(pixel_card, style="StudioCardContent.TFrame")
+        self.pixel_dimensions_separator = ttk.Separator(pixel_card)
+        self.pixel_dimensions_separator.pack(fill="x", pady=(10, 8))
+        self.random_pixel_dimensions_frame = ttk.Frame(
+            pixel_card, style="StudioCardContent.TFrame"
+        )
+        ttk.Label(
+            self.random_pixel_dimensions_frame, text="Random pixel dimensions",
+            style="StudioField.TLabel"
+        ).pack(anchor="w")
+        dimension_checks = ttk.Frame(
+            self.random_pixel_dimensions_frame, style="StudioCardContent.TFrame"
+        )
         dimension_checks.pack(fill="x", pady=(5, 2))
         self.pixel_width_check = ttk.Checkbutton(
             dimension_checks, text="Width 1–4", variable=self.random_pixel_width_var,
@@ -7674,7 +7706,7 @@ class RandomPixelGenerator:
         )
         self.pixel_height_check.pack(side="left", expand=True, anchor="w")
         self.pixel_probability_button = ttk.Button(
-            pixel_card, text="Edit probability distributions…",
+            self.random_pixel_dimensions_frame, text="Edit probability distributions…",
             command=self.show_pixel_probability_settings, style="StudioUtility.TButton",
         )
         self.pixel_probability_button.pack(fill="x", pady=(7, 0))
@@ -7683,14 +7715,29 @@ class RandomPixelGenerator:
             self.inspector, text="Appearance", padding=(10, 9), style="StudioCard.TLabelframe"
         )
         appearance_card.pack(fill="x", pady=(0, 10))
-        ttk.Label(appearance_card, text="Fractal family", style="StudioField.TLabel").pack(anchor="w")
+        self.fractal_controls_frame = ttk.Frame(
+            appearance_card, style="StudioCardContent.TFrame"
+        )
+        ttk.Label(
+            self.fractal_controls_frame, text="Fractal family",
+            style="StudioField.TLabel"
+        ).pack(anchor="w")
         self.fractal_type_combo = ttk.Combobox(
-            appearance_card, textvariable=self.fractal_type_var,
+            self.fractal_controls_frame, textvariable=self.fractal_type_var,
             values=FRACTAL_TYPE_OPTIONS, width=25, state="readonly",
         )
         self.fractal_type_combo.pack(fill="x", pady=(3, 8))
         self.fractal_type_combo.bind("<<ComboboxSelected>>", self._on_fractal_type_change)
-        ttk.Label(appearance_card, text="Screen effect", style="StudioField.TLabel").pack(anchor="w")
+        self.reset_view_button = ttk.Button(
+            self.fractal_controls_frame, text="Reset Fractal View", command=self.reset_fractal_view,
+            state="disabled", style="StudioUtility.TButton",
+        )
+        self.reset_view_button.pack(fill="x")
+        self.fractal_controls_frame.pack(fill="x", pady=(0, 8))
+        self.screen_effect_label = ttk.Label(
+            appearance_card, text="Screen effect", style="StudioField.TLabel"
+        )
+        self.screen_effect_label.pack(anchor="w")
         effect_row = ttk.Frame(appearance_card, style="StudioCardContent.TFrame")
         effect_row.pack(fill="x", pady=(3, 8))
         self.effect_combo = ttk.Combobox(
@@ -7710,12 +7757,6 @@ class RandomPixelGenerator:
         )
         self.screen_shape_combo.pack(fill="x", pady=(3, 8))
         self.screen_shape_combo.bind("<<ComboboxSelected>>", self._on_screen_shape_change)
-        self.reset_view_button = ttk.Button(
-            appearance_card, text="Reset Fractal View", command=self.reset_fractal_view,
-            state="disabled", style="StudioUtility.TButton",
-        )
-        self.reset_view_button.pack(fill="x")
-
         warning_frame = ttk.Frame(self.inspector)
         warning_frame.pack(fill="x")
         self.random_video_resolution_warning = ttk.Label(
@@ -7773,12 +7814,10 @@ class RandomPixelGenerator:
             primary_actions_frame, text="Generate Pixels", command=self.generate_image,
             style="StudioPrimary.TButton",
         )
-        self.generate_button.pack(side="left", padx=(0, 6))
         self.fractal_button = ttk.Button(
             primary_actions_frame, text="Generate Fractal", command=self.generate_fractal,
             style="StudioSecondary.TButton",
         )
-        self.fractal_button.pack(side="left", padx=(0, 6))
         self.save_button = ttk.Button(
             primary_actions_frame, text="Save PNG", command=self.save_image,
             state="disabled", style="StudioUtility.TButton",
@@ -8027,6 +8066,9 @@ class RandomPixelGenerator:
                 "Mouse wheel: change pixel doubling   ·   Left-drag: pan   ·   "
                 "Right-drag: rotate   ·   Screen mask stays fixed"
             ),
+            # Keep a one-line footer slot in both workspaces. Hiding this label
+            # in Fractal mode used to make the shared preview canvas taller;
+            # aspect-aware fitting then widened the main window slightly.
             anchor="center", justify="center", padding=(10, 3, 10, 7),
             style="StudioMuted.TLabel",
         )
@@ -8035,6 +8077,8 @@ class RandomPixelGenerator:
         # ttk widgets are themed by ttkbootstrap; apply matching colors to the
         # remaining classic Tk scales, canvas, menus and About hyperlink.
         self._apply_classic_widget_theme()
+        self._update_workspace_navigation_state()
+        self._update_workspace_control_states(busy=False)
 
         self.root.update_idletasks()
         self.resize_window_to_image(*DEFAULT_IMAGE_RESOLUTION)
@@ -8205,7 +8249,7 @@ class RandomPixelGenerator:
         )
         self.about_menu = tk.Menu(self.root, tearoff=0)
         self._native_theme_menus.append(self.about_menu)
-        self.about_menu.add_command(label="Pixel Generator V1.7.8", command=self.show_about)
+        self.about_menu.add_command(label="Pixel Generator V1.7.12", command=self.show_about)
         self.about_menu_button = ttk.Menubutton(
             self.menu_bar, text="About", menu=self.about_menu
         )
@@ -8349,7 +8393,7 @@ class RandomPixelGenerator:
 
         ttk.Label(
             content,
-            text="Pixel Generator V1.7.8",
+            text="Pixel Generator V1.7.12",
             font=("Segoe UI", 11, "bold"),
         ).pack(anchor="center", pady=(0, 10))
 
@@ -8558,24 +8602,35 @@ class RandomPixelGenerator:
         self._commit_fractal_view(reset_fractal_view_state(self.current_fractal_view_state))
 
     def _set_pixel_interaction_hint_visible(self, image_type):
-        """Show wheel/drag help only for Random Pixel and refit the preview."""
+        """Update workspace help without changing the shared preview geometry.
+
+        The footer remains packed at a fixed one-line height in both generator
+        workspaces. Previously it was hidden in Fractal mode, which gave the
+        center canvas extra vertical space and caused aspect-aware window fitting
+        to make the Fractal preview slightly wider than the Pixel preview.
+        """
         hint = getattr(self, "pixel_interaction_hint", None)
         if hint is None:
             return
-        changed = False
+        if image_type == "fractal":
+            help_text = (
+                "Mouse wheel: zoom   ·   Left-drag: pan   ·   "
+                "Right-drag: rotate   ·   Explore fractal view"
+            )
+        else:
+            help_text = (
+                "Mouse wheel: pixel doubling   ·   Left-drag: pan   ·   "
+                "Right-drag: rotate   ·   Screen mask stays fixed"
+            )
         try:
-            if image_type == "random":
-                if hint.winfo_manager() != "pack":
-                    hint.pack(fill="x", before=self.status_label)
-                    changed = True
-            elif hint.winfo_manager():
-                hint.pack_forget()
-                changed = True
-            if changed and self._window_geometry_initialized:
+            if hint.winfo_manager() != "pack":
+                hint.pack(fill="x", before=self.status_label)
+            if hint.cget("text") != help_text:
+                hint.configure(text=help_text)
+            # Updating the single-line text must not call resize_window_to_image:
+            # the canvas and window have the same dimensions in both modes.
+            if self._window_geometry_initialized:
                 self.root.update_idletasks()
-                self.resize_window_to_image(
-                    int(self.width_var.get()), int(self.height_var.get())
-                )
         except (tk.TclError, TypeError, ValueError):
             # A screen transition during application shutdown should be harmless.
             pass
@@ -8902,56 +8957,206 @@ class RandomPixelGenerator:
         """Select the Fractal workspace without generating new content."""
         return self._switch_generator_workspace("fractal")
 
-    def _switch_generator_workspace(self, image_type):
-        """Switch the visible generator context while preserving the current preview.
-
-        Navigation is deliberately separate from generation: only the central
-        Generate Pixels / Generate Fractal actions create new content.
-        """
-        target_mode = "fractal" if image_type == "fractal" else "random"
-        if any(bool(getattr(self, name, False)) for name in (
+    def _workspace_operation_busy(self):
+        """Return whether a render or export currently owns shared render state."""
+        return any(bool(getattr(self, name, False)) for name in (
             "is_generating", "is_exporting_video", "is_exporting_gif",
             "is_batch_generating", "is_exporting_animation",
-        )):
+        ))
+
+    def _sync_selected_workspace_preferences(self):
+        """Apply deferred workspace settings once shared render/export work is idle."""
+        if self._workspace_operation_busy():
+            return False
+        target_mode = (
+            "fractal" if getattr(self, "_active_generator_workspace", "random") == "fractal"
+            else "random"
+        )
+        if getattr(self, "_active_color_depth_mode", "random") != target_mode:
+            self._activate_color_depth_mode(target_mode)
+        if getattr(self, "_active_visual_preferences_mode", "random") != target_mode:
+            self._activate_workspace_visual_preferences(target_mode)
+        return True
+
+    def _save_workspace_render_state(self, mode=None):
+        """Save the currently displayed render under its owning workspace.
+
+        The canvas is shared, but the source and processed PIL images are kept
+        separately for Random Pixel and Fractal. Tk ``PhotoImage`` instances are
+        intentionally recreated when a cached render is restored.
+        """
+        states = getattr(self, "_workspace_render_states", None)
+        if not isinstance(states, dict):
+            self._workspace_render_states = {"random": None, "fractal": None}
+            states = self._workspace_render_states
+
+        mode = mode or getattr(self, "current_image_type", "random")
+        mode = "fractal" if mode == "fractal" else "random"
+        # Never save a Pixel image under Fractal (or vice versa) when the active
+        # navigation workspace and the currently displayed render differ.
+        if getattr(self, "current_image_type", mode) != mode:
             return False
 
-        # Capture the outgoing controls, then load the target workspace's
-        # independent color-depth, grayscale, and pixel-doubling preferences.
+        if getattr(self, "base_image", None) is None and getattr(self, "image", None) is None:
+            states[mode] = None
+            return True
+
+        states[mode] = {
+            "base_image": getattr(self, "base_image", None),
+            "image": getattr(self, "image", None),
+            "current_depth": getattr(self, "current_depth", None),
+            "current_color_count": getattr(self, "current_color_count", None),
+            "current_image_type": mode,
+            "current_fractal_type": getattr(self, "current_fractal_type", DEFAULT_FRACTAL_TYPE),
+            "current_fractal_view_state": (
+                dict(self.current_fractal_view_state)
+                if isinstance(getattr(self, "current_fractal_view_state", None), dict)
+                else None
+            ),
+            "current_render_backend": getattr(self, "current_render_backend", None),
+            "current_render_device": getattr(self, "current_render_device", None),
+            "current_numba_threads": getattr(self, "current_numba_threads", None),
+            "current_render_seconds": getattr(self, "current_render_seconds", None),
+            "current_backend_setup_seconds": getattr(self, "current_backend_setup_seconds", None),
+            "current_render_reason": getattr(self, "current_render_reason", None),
+            "pixelated_preview_cache": getattr(self, "_pixelated_preview_cache", None),
+            "pixel_width_seed": getattr(self, "_pixel_width_seed", None),
+            "pixel_height_seed": getattr(self, "_pixel_height_seed", None),
+            "cursor_rotation_operations": [
+                dict(item) if isinstance(item, dict) else item
+                for item in getattr(self, "_cursor_rotation_operations", [])
+            ],
+            "pixel_doubling_backend": getattr(self, "_pixel_doubling_backend", None),
+            "cursor_rotation_backend": getattr(self, "_cursor_rotation_backend", None),
+            "fractal_history": [
+                dict(item) if isinstance(item, dict) else item
+                for item in getattr(self, "fractal_history", [])
+            ],
+            "fractal_history_index": getattr(self, "fractal_history_index", -1),
+        }
+        return True
+
+    def _restore_workspace_render_state(self, mode):
+        """Restore a generator's own last render, or clear the canvas if absent."""
+        mode = "fractal" if mode == "fractal" else "random"
+        state = getattr(self, "_workspace_render_states", {}).get(mode)
+
+        if state is None:
+            self.base_image = None
+            self.image = None
+            self.current_depth = None
+            self.current_color_count = None
+            self.current_image_type = mode
+            self.current_fractal_type = DEFAULT_FRACTAL_TYPE
+            self.current_fractal_view_state = None
+            self.current_render_backend = None
+            self.current_render_device = None
+            self.current_numba_threads = None
+            self.current_render_seconds = None
+            self.current_backend_setup_seconds = None
+            self.current_render_reason = None
+            self._pixelated_preview_cache = None
+            self._pixel_width_seed = None
+            self._pixel_height_seed = None
+            self._cursor_rotation_operations = []
+            self._cursor_rotation_drag = None
+            self._pixel_doubling_backend = None
+            self._cursor_rotation_backend = None
+            self.fractal_history = []
+            self.fractal_history_index = -1
+            self.preview_photo = None
+            self.preview_bounds = None
+            canvas = getattr(self, "canvas", None)
+            if canvas is not None:
+                canvas.delete("all")
+        else:
+            self.base_image = state.get("base_image")
+            self.image = state.get("image")
+            self.current_depth = state.get("current_depth")
+            self.current_color_count = state.get("current_color_count")
+            self.current_image_type = mode
+            self.current_fractal_type = state.get("current_fractal_type", DEFAULT_FRACTAL_TYPE)
+            saved_view = state.get("current_fractal_view_state")
+            self.current_fractal_view_state = dict(saved_view) if isinstance(saved_view, dict) else None
+            self.current_render_backend = state.get("current_render_backend")
+            self.current_render_device = state.get("current_render_device")
+            self.current_numba_threads = state.get("current_numba_threads")
+            self.current_render_seconds = state.get("current_render_seconds")
+            self.current_backend_setup_seconds = state.get("current_backend_setup_seconds")
+            self.current_render_reason = state.get("current_render_reason")
+            self._pixelated_preview_cache = state.get("pixelated_preview_cache")
+            self._pixel_width_seed = state.get("pixel_width_seed")
+            self._pixel_height_seed = state.get("pixel_height_seed")
+            self._cursor_rotation_operations = [
+                dict(item) if isinstance(item, dict) else item
+                for item in state.get("cursor_rotation_operations", [])
+            ]
+            self._cursor_rotation_drag = None
+            self._pixel_doubling_backend = state.get("pixel_doubling_backend")
+            self._cursor_rotation_backend = state.get("cursor_rotation_backend")
+            self.fractal_history = [
+                dict(item) if isinstance(item, dict) else item
+                for item in state.get("fractal_history", [])
+            ]
+            self.fractal_history_index = int(state.get("fractal_history_index", -1))
+            self.preview_photo = None
+            self.preview_bounds = None
+            if self.image is not None:
+                self.show_preview()
+                self._update_image_status()
+            else:
+                canvas = getattr(self, "canvas", None)
+                if canvas is not None:
+                    canvas.delete("all")
+
+        set_hint = getattr(self, "_set_pixel_interaction_hint_visible", None)
+        if callable(set_hint):
+            set_hint(mode)
+        update_navigation = getattr(self, "_update_navigation_menu_state", None)
+        if callable(update_navigation):
+            update_navigation()
+        save_button = getattr(self, "save_button", None)
+        if save_button is not None:
+            busy_check = getattr(self, "_workspace_operation_busy", None)
+            busy = bool(busy_check()) if callable(busy_check) else False
+            save_button.configure(
+                state="normal" if self.image is not None and not busy else "disabled"
+            )
+        return state is not None and self.image is not None
+
+    def _switch_generator_workspace(self, image_type):
+        """Switch to a workspace and restore that generator's own last render."""
+        target_mode = "fractal" if image_type == "fractal" else "random"
+        busy = self._workspace_operation_busy()
+        previous_mode = getattr(self, "_active_generator_workspace", "random")
+
+        # Save the outgoing workspace's render and control settings before
+        # loading the destination.  This is safe during a render: workers only
+        # publish their result through the queue, and the UI thread owns images.
+        self._save_workspace_render_state(previous_mode)
         self._remember_color_depth_selection()
         self._remember_workspace_visual_preferences()
-        self._activate_color_depth_mode(target_mode)
-        self._activate_workspace_visual_preferences(target_mode)
         self._active_generator_workspace = target_mode
-        self._update_workspace_navigation_state()
-        self._update_workspace_control_states(busy=False)
+        if not busy:
+            self._sync_selected_workspace_preferences()
 
-        # Keep the existing image exactly as it is. This is a navigation action,
-        # not a hidden Generate operation or a preview refresh.
-        current_image_type = getattr(self, "current_image_type", None)
-        if getattr(self, "image", None) is None:
-            message = (
-                "Fractal workspace selected. Click Generate Fractal to create content."
-                if target_mode == "fractal" else
-                "Pixel workspace selected. Click Generate Pixels to create content."
-            )
-            subtitle = "No preview yet · use Generate Fractal to render a fractal" if target_mode == "fractal" else "No preview yet · use Generate Pixels to create random pixel art"
-        elif current_image_type == target_mode:
-            message = (
-                "Fractal workspace selected. Existing fractal preview preserved."
-                if target_mode == "fractal" else
-                "Pixel workspace selected. Existing pixel preview preserved."
-            )
-            subtitle = "Current fractal preview · exports retain full resolution" if target_mode == "fractal" else "Current random pixel preview · exports retain full resolution"
-        else:
-            previous = "fractal" if current_image_type == "fractal" else "random pixel"
-            next_action = "Generate Fractal" if target_mode == "fractal" else "Generate Pixels"
-            message = (
-                f"{target_mode.title()} workspace selected. Existing {previous} preview preserved; "
-                f"click {next_action} to create new content."
-            )
+        has_target_preview = self._restore_workspace_render_state(target_mode)
+        self._update_workspace_navigation_state()
+        self._update_workspace_control_states(busy=busy)
+
+        next_action = "Generate Fractal" if target_mode == "fractal" else "Generate Pixels"
+        if has_target_preview:
             subtitle = (
-                f"Showing the previous {previous} preview · click {next_action} to render this workspace"
+                "Last Fractal render restored · Generate Fractal to create another"
+                if target_mode == "fractal" else
+                "Last Pixel render restored · Generate Pixels to create another"
             )
+            message = f"{target_mode.title()} workspace selected. Its previous render has been restored."
+        else:
+            subtitle = f"No {target_mode.title()} render yet · use {next_action} to create content"
+            message = f"{target_mode.title()} workspace selected. No previous render is saved yet."
+        if busy:
+            message += " The current operation continues; its result will be saved in its own workspace."
         if hasattr(self, "workspace_heading_label"):
             self.workspace_heading_label.configure(
                 text="LIVE CANVAS — FRACTAL" if target_mode == "fractal"
@@ -8964,8 +9169,8 @@ class RandomPixelGenerator:
         return True
 
     def _update_workspace_navigation_state(self):
-        """Highlight the selected workspace without changing generated content."""
-        mode = getattr(self, "_active_generator_workspace", "random")
+        """Apply the selected workspace's view without generating or replacing content."""
+        mode = "fractal" if getattr(self, "_active_generator_workspace", "random") == "fractal" else "random"
         pixel_style = "StudioNavActive.TButton" if mode == "random" else "StudioNav.TButton"
         fractal_style = "StudioNavActive.TButton" if mode == "fractal" else "StudioNav.TButton"
         for name, style in (
@@ -8975,14 +9180,69 @@ class RandomPixelGenerator:
             control = getattr(self, name, None)
             if control is not None:
                 control.configure(style=style)
-        # The central buttons remain the explicit content-generation actions.
-        if hasattr(self, "generate_button"):
-            self.generate_button.configure(
+
+        # Each workspace has one visible primary generation action. Navigation
+        # therefore changes the actual workspace view, not only the highlight.
+        pixel_action = getattr(self, "generate_button", None)
+        fractal_action = getattr(self, "fractal_button", None)
+        save_action = getattr(self, "save_button", None)
+        if mode == "random":
+            if fractal_action is not None and fractal_action.winfo_manager():
+                fractal_action.pack_forget()
+            if pixel_action is not None and not pixel_action.winfo_manager():
+                if save_action is not None and save_action.winfo_manager():
+                    pixel_action.pack(side="left", padx=(0, 6), before=save_action)
+                else:
+                    pixel_action.pack(side="left", padx=(0, 6))
+        else:
+            if pixel_action is not None and pixel_action.winfo_manager():
+                pixel_action.pack_forget()
+            if fractal_action is not None and not fractal_action.winfo_manager():
+                if save_action is not None and save_action.winfo_manager():
+                    fractal_action.pack(side="left", padx=(0, 6), before=save_action)
+                else:
+                    fractal_action.pack(side="left", padx=(0, 6))
+
+        # Random pixel dimensions belong only to the Pixel workspace; fractal
+        # family and view-reset controls belong only to the Fractal workspace.
+        random_dimensions = getattr(self, "random_pixel_dimensions_frame", None)
+        random_separator = getattr(self, "pixel_dimensions_separator", None)
+        fractal_controls = getattr(self, "fractal_controls_frame", None)
+        if mode == "random":
+            if random_separator is not None and not random_separator.winfo_manager():
+                random_separator.pack(fill="x", pady=(10, 8))
+            if random_dimensions is not None and not random_dimensions.winfo_manager():
+                if random_separator is not None and random_separator.winfo_manager():
+                    random_dimensions.pack(fill="x", after=random_separator)
+                else:
+                    random_dimensions.pack(fill="x")
+            if fractal_controls is not None and fractal_controls.winfo_manager():
+                fractal_controls.pack_forget()
+        else:
+            if random_dimensions is not None and random_dimensions.winfo_manager():
+                random_dimensions.pack_forget()
+            if random_separator is not None and random_separator.winfo_manager():
+                random_separator.pack_forget()
+            if fractal_controls is not None and not fractal_controls.winfo_manager():
+                screen_effect_label = getattr(self, "screen_effect_label", None)
+                if screen_effect_label is not None and screen_effect_label.winfo_manager():
+                    fractal_controls.pack(fill="x", pady=(0, 8), before=screen_effect_label)
+                else:
+                    fractal_controls.pack(fill="x", pady=(0, 8))
+
+        if pixel_action is not None:
+            pixel_action.configure(
                 style="StudioPrimary.TButton" if mode == "random" else "StudioSecondary.TButton"
             )
-        if hasattr(self, "fractal_button"):
-            self.fractal_button.configure(
+        if fractal_action is not None:
+            fractal_action.configure(
                 style="StudioPrimary.TButton" if mode == "fractal" else "StudioSecondary.TButton"
+            )
+        heading = getattr(self, "workspace_heading_label", None)
+        if heading is not None:
+            heading.configure(
+                text="LIVE CANVAS — FRACTAL" if mode == "fractal"
+                else "LIVE CANVAS — RANDOM PIXEL"
             )
 
     def _update_workspace_control_states(self, busy=None):
@@ -9013,10 +9273,12 @@ class RandomPixelGenerator:
                 and not busy
             )
             reset_button.configure(state="normal" if can_reset else "disabled")
+        # Workspace navigation is always available, including while a render or
+        # export is running. Shared render settings are deferred until idle.
         for name in ("pixel_workspace_button", "fractal_workspace_button"):
             control = getattr(self, name, None)
             if control is not None:
-                control.configure(state="disabled" if busy else "normal")
+                control.configure(state="normal")
 
     def _persist_workspace_visual_preferences(self):
         """Save independent grayscale and pixel-doubling settings per workspace."""
@@ -9309,6 +9571,10 @@ class RandomPixelGenerator:
                     rotated, getattr(self, "applied_screen_shape", "Default")
                 )
                 self.show_preview()
+                # Keep the processed image in the owning generator's cache.
+                # This also records live pixel-size, effect, shape and rotation
+                # adjustments so they survive a switch to the other workspace.
+                self._save_workspace_render_state()
                 self._update_image_status()
                 self.save_button.configure(state="normal")
             except Exception as exc:
@@ -9993,6 +10259,19 @@ class RandomPixelGenerator:
                 _, self.base_image, width, height, depth, color_count,
                 image_type, fractal_type, render_info, fractal_view_state, new_fractal_generation,
             ) = result
+            selected_workspace = getattr(
+                self, "_active_generator_workspace", image_type
+            )
+            # The operation can finish after the user has switched workspaces.
+            # Process its preview with the originating workspace's settings,
+            # cache that render, then restore whichever workspace is selected.
+            activate_depth = getattr(self, "_activate_color_depth_mode", None)
+            if callable(activate_depth):
+                activate_depth(image_type)
+            activate_visuals = getattr(self, "_activate_workspace_visual_preferences", None)
+            if callable(activate_visuals):
+                activate_visuals(image_type)
+            self._pixelated_preview_cache = None
             # A fractal pan/zoom/undo/redo re-renders the same logical image
             # from a new viewport. Keep its manual cursor-centered rotation
             # operations so the rotated presentation survives navigation.
@@ -10068,6 +10347,42 @@ class RandomPixelGenerator:
                     self.fractal_history[self.fractal_history_index] = dict(fractal_view_state)
                 else:
                     self._reset_fractal_history(fractal_view_state)
+            save_workspace_state = getattr(self, "_save_workspace_render_state", None)
+            if callable(save_workspace_state):
+                save_workspace_state(image_type)
+            else:
+                RandomPixelGenerator._save_workspace_render_state(self, image_type)
+            if selected_workspace != image_type:
+                # Restore the selected workspace's control values after the
+                # background result has been stored under its own generator.
+                if callable(activate_depth):
+                    activate_depth(selected_workspace)
+                if callable(activate_visuals):
+                    activate_visuals(selected_workspace)
+                restore_workspace_state = getattr(
+                    self, "_restore_workspace_render_state", None
+                )
+                if callable(restore_workspace_state):
+                    restore_workspace_state(selected_workspace)
+                else:
+                    RandomPixelGenerator._restore_workspace_render_state(
+                        self, selected_workspace
+                    )
+                self.status_var.set(
+                    f"{image_type.title()} render completed and saved. "
+                    f"Showing the {selected_workspace.title()} workspace."
+                )
+                if hasattr(self, "workspace_subtitle_label"):
+                    if self.image is None:
+                        action = "Generate Fractal" if selected_workspace == "fractal" else "Generate Pixels"
+                        self.workspace_subtitle_label.configure(
+                            text=f"No {selected_workspace.title()} render yet · use {action} to create content"
+                        )
+                    else:
+                        label = "Fractal" if selected_workspace == "fractal" else "Pixel"
+                        self.workspace_subtitle_label.configure(
+                            text=f"Last {label} render restored · ready to continue"
+                        )
             self._set_action_buttons()
 
         self.root.after(60, self._poll_image_result)
@@ -11908,6 +12223,11 @@ class RandomPixelGenerator:
         self.save_button.configure(
             state="normal" if self.image is not None and not busy else "disabled"
         )
+        # A user may change workspaces during an active render/export. The view
+        # switches immediately, while global grayscale/depth settings are only
+        # swapped once the worker no longer reads them.
+        if not busy:
+            self._sync_selected_workspace_preferences()
         self._update_workspace_navigation_state()
         self._update_workspace_control_states(busy=busy)
 
