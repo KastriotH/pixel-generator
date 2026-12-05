@@ -34,3 +34,6 @@ It is an experimental creative tool where mathematics, randomness, programming, 
 Project: https://github.com/KastriotH/pixel-generator
 
 Download: https://kastrioth.itch.io/creative-procedural-graphics-application
+
+<img width="2321" height="1281" alt="{E20CADE0-1076-455C-9F5E-ACF70472EC03}" src="https://github.com/user-attachments/assets/bb30dfe9-25eb-4a7c-aa18-31ed0cc8acca" />
+
