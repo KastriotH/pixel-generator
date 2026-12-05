@@ -573,8 +573,11 @@ IMAGE_RESOLUTION_LOOKUP = {
     for label, width, height in IMAGE_RESOLUTION_PRESETS
 }
 DEFAULT_IMAGE_RESOLUTION = (1920, 1080)
-# Keep the main UI compact; output resolution controls the render, not window width.
+# Keep a sensible minimum width, then scale the studio workspace to the
+# available monitor width. Output resolution controls rendering, not the UI.
 DEFAULT_MAIN_WINDOW_WIDTH = 1450
+MAIN_WINDOW_WIDTH_FILL_RATIO = 0.95
+MAIN_WINDOW_HEIGHT_FILL_RATIO = 0.95
 DEFAULT_IMAGE_RESOLUTION_LABEL = "16:9 — 1920 × 1080"
 
 
@@ -1154,6 +1157,127 @@ def save_theme_preference(theme_name, path=None):
     try:
         with open(temporary_path, "w", encoding="utf-8") as settings_file:
             json.dump({"theme": theme_name}, settings_file)
+        os.replace(temporary_path, path)
+    finally:
+        try:
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
+        except OSError:
+            pass
+
+
+def get_color_depth_preferences_path():
+    """Return the per-user path for independent Pixel and Fractal color depths."""
+    return os.path.join(
+        os.path.dirname(get_window_position_path()), "color_depth_preferences.json"
+    )
+
+
+DEFAULT_COLOR_DEPTH_PREFERENCES = {"random": 1, "fractal": 24}
+
+
+def normalize_color_depth_preferences(values):
+    """Return valid, independent color-depth selections for both workspaces."""
+    values = values if isinstance(values, dict) else {}
+    normalized = {}
+    for mode, default in DEFAULT_COLOR_DEPTH_PREFERENCES.items():
+        try:
+            depth = int(values.get(mode, default))
+        except (TypeError, ValueError):
+            depth = default
+        normalized[mode] = depth if depth in COLOR_DEPTH_OPTIONS else default
+    return normalized
+
+
+def load_color_depth_preferences(path=None):
+    """Load separate Random Pixel and Fractal depths, with 1-/24-bit defaults."""
+    path = path or get_color_depth_preferences_path()
+    try:
+        with open(path, "r", encoding="utf-8") as settings_file:
+            settings = json.load(settings_file)
+        return normalize_color_depth_preferences(settings)
+    except (OSError, ValueError, TypeError, AttributeError):
+        return dict(DEFAULT_COLOR_DEPTH_PREFERENCES)
+
+
+def save_color_depth_preferences(values, path=None):
+    """Atomically persist valid color-depth selections for both workspaces."""
+    normalized = normalize_color_depth_preferences(values)
+    path = path or get_color_depth_preferences_path()
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    temporary_path = path + ".tmp"
+    try:
+        with open(temporary_path, "w", encoding="utf-8") as settings_file:
+            json.dump(normalized, settings_file, indent=2)
+        os.replace(temporary_path, path)
+    finally:
+        try:
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
+        except OSError:
+            pass
+
+
+def get_workspace_visual_preferences_path():
+    """Return the per-user path for independent Pixel/Fractal visual settings."""
+    return os.path.join(
+        os.path.dirname(get_window_position_path()), "workspace_visual_preferences.json"
+    )
+
+
+DEFAULT_WORKSPACE_VISUAL_PREFERENCES = {
+    "random": {"grayscale": False, "pixel_doubling": 1},
+    "fractal": {"grayscale": False, "pixel_doubling": 1},
+}
+
+
+def normalize_workspace_visual_preferences(values):
+    """Return validated, independent grayscale and pixel-doubling settings."""
+    values = values if isinstance(values, dict) else {}
+    normalized = {}
+    for mode, defaults in DEFAULT_WORKSPACE_VISUAL_PREFERENCES.items():
+        selected = values.get(mode, {})
+        if not isinstance(selected, dict):
+            selected = {}
+        grayscale = selected.get("grayscale", defaults["grayscale"])
+        if not isinstance(grayscale, bool):
+            grayscale = defaults["grayscale"]
+        try:
+            pixel_doubling = int(selected.get("pixel_doubling", defaults["pixel_doubling"]))
+        except (TypeError, ValueError, OverflowError):
+            pixel_doubling = defaults["pixel_doubling"]
+        if not 1 <= pixel_doubling <= 32:
+            pixel_doubling = defaults["pixel_doubling"]
+        normalized[mode] = {
+            "grayscale": grayscale,
+            "pixel_doubling": pixel_doubling,
+        }
+    return normalized
+
+
+def load_workspace_visual_preferences(path=None):
+    """Load separate Random Pixel and Fractal grayscale/pixel-size selections."""
+    path = path or get_workspace_visual_preferences_path()
+    try:
+        with open(path, "r", encoding="utf-8") as settings_file:
+            return normalize_workspace_visual_preferences(json.load(settings_file))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return normalize_workspace_visual_preferences({})
+
+
+def save_workspace_visual_preferences(values, path=None):
+    """Atomically save each workspace's independent grayscale and pixel size."""
+    normalized = normalize_workspace_visual_preferences(values)
+    path = path or get_workspace_visual_preferences_path()
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    temporary_path = path + ".tmp"
+    try:
+        with open(temporary_path, "w", encoding="utf-8") as settings_file:
+            json.dump(normalized, settings_file, indent=2)
         os.replace(temporary_path, path)
     finally:
         try:
@@ -3360,6 +3484,90 @@ def detect_screen_work_area(root):
     return 0, 0, screen_width, screen_height
 
 
+def calculate_startup_window_width(
+    work_area,
+    edge_margin=8,
+    decoration_width=24,
+    minimum_width=DEFAULT_MAIN_WINDOW_WIDTH,
+    fill_ratio=MAIN_WINDOW_WIDTH_FILL_RATIO,
+):
+    """Choose a roomy startup width from the monitor's usable horizontal area.
+
+    The studio uses at least ``minimum_width`` where the monitor permits, and
+    otherwise fills ``fill_ratio`` of the usable display width. This makes the
+    preview workspace meaningfully wider on 1920px and ultrawide displays while
+    preserving safe margins and clamping cleanly on smaller monitors.
+    """
+    _left, _top, work_width, _work_height = (int(value) for value in work_area)
+    edge_margin = max(0, int(edge_margin))
+    decoration_width = max(0, int(decoration_width))
+    available_width = max(1, work_width - (2 * edge_margin) - decoration_width)
+    ratio = max(0.50, min(0.98, float(fill_ratio)))
+    preferred_width = max(int(minimum_width), int(round(available_width * ratio)))
+    return min(available_width, max(520, preferred_width))
+
+
+def calculate_startup_window_height(
+    work_area,
+    edge_margin=8,
+    decoration_height=52,
+    fill_ratio=MAIN_WINDOW_HEIGHT_FILL_RATIO,
+):
+    """Choose a tall startup workspace using the monitor's usable height.
+
+    The main window fills a consistent proportion of the monitor work area,
+    rather than deriving its height from the selected image/output resolution.
+    The taskbar and a small safety margin are excluded before applying the
+    fill ratio, so the full application remains visible on startup.
+    """
+    _left, _top, _work_width, work_height = (int(value) for value in work_area)
+    edge_margin = max(0, int(edge_margin))
+    decoration_height = max(0, int(decoration_height))
+    available_height = max(
+        1, work_height - (2 * edge_margin) - decoration_height
+    )
+    ratio = max(0.50, min(0.98, float(fill_ratio)))
+    preferred_height = int(round(available_height * ratio))
+    return min(available_height, max(360, preferred_height))
+
+
+def calculate_preview_fit_window_width(
+    image_width,
+    image_height,
+    work_area,
+    preview_height,
+    non_preview_width,
+    minimum_preview_width=320,
+    edge_margin=8,
+    decoration_width=24,
+):
+    """Size the full studio around an aspect-correct preview and both sidebars.
+
+    ``non_preview_width`` is measured from the realized Tk layout and includes
+    the left navigation rail, right inspector, shell padding, and their gaps.
+    The remaining preview column is sized to the image aspect ratio at the
+    current usable preview height. The requested width is capped at the normal
+    monitor-aware workspace maximum so wide formats still fit smaller screens.
+    """
+    image_width = int(image_width)
+    image_height = int(image_height)
+    preview_height = max(1, int(preview_height))
+    non_preview_width = max(0, int(non_preview_width))
+    minimum_preview_width = max(1, int(minimum_preview_width))
+    if image_width <= 0 or image_height <= 0:
+        raise ValueError("Image dimensions must be positive.")
+
+    aspect_preview_width = int(round(preview_height * image_width / image_height))
+    preview_width = max(minimum_preview_width, aspect_preview_width)
+    required_window_width = max(520, non_preview_width + preview_width)
+    maximum_window_width = calculate_startup_window_width(
+        work_area,
+        edge_margin=edge_margin,
+        decoration_width=decoration_width,
+    )
+    return min(maximum_window_width, required_window_width)
+
+
 def calculate_bounded_window_geometry(
     image_width,
     image_height,
@@ -3398,7 +3606,11 @@ def calculate_bounded_window_geometry(
         1, work_height - (2 * edge_margin) - decoration_height
     )
 
-    requested_width = max(520, DEFAULT_MAIN_WINDOW_WIDTH)
+    requested_width = calculate_startup_window_width(
+        work_area,
+        edge_margin=edge_margin,
+        decoration_width=decoration_width,
+    )
     if fixed_window_width is not None:
         # The main window width is established at startup and is independent
         # of the selected output resolution. Large image presets must not
@@ -3407,10 +3619,13 @@ def calculate_bounded_window_geometry(
     elif minimum_window_width is not None:
         # Backwards-compatible lower-bound behavior for callers that need it.
         requested_width = max(requested_width, int(minimum_window_width))
-    # Keep the preview workspace at a stable height across output resolutions.
-    # The selected image size controls the render/export dimensions, not the UI
-    # height; otherwise small presets collapse the preview area.
-    requested_height = max(360, image_height + 150)
+    # Fill most of the monitor's usable vertical area at startup. Output image
+    # resolution controls rendering/export dimensions, not workspace geometry.
+    requested_height = calculate_startup_window_height(
+        work_area,
+        edge_margin=edge_margin,
+        decoration_height=decoration_height,
+    )
     if fixed_window_height is not None:
         requested_height = max(360, int(fixed_window_height))
     window_width = min(requested_width, available_width)
@@ -7170,7 +7385,7 @@ class RandomPixelGenerator:
 
     def __init__(self, root):
         self.root = root
-        self.root.title("Random Pixel Image & Video Generator")
+        self.root.title("RPG Studio — Random Pixel Generator")
         self.window_position_path = get_window_position_path()
         self.saved_window_position = load_window_position(self.window_position_path)
         self.theme_preference_path = get_theme_preference_path()
@@ -7221,7 +7436,9 @@ class RandomPixelGenerator:
         self._position_save_after_id = None
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.bind("<Configure>", self._on_window_configure, add="+")
+        self._configure_studio_styles()
         self._create_menu()
+        self.preview_canvas_bg = "#111923"
         self.image = None
         self.base_image = None
         # Cache the processed, unrotated preview source. Cursor rotation changes
@@ -7253,14 +7470,29 @@ class RandomPixelGenerator:
         self.width_var = tk.StringVar(value=str(DEFAULT_IMAGE_RESOLUTION[0]))
         self.height_var = tk.StringVar(value=str(DEFAULT_IMAGE_RESOLUTION[1]))
         self.resolution_var = tk.StringVar(value=DEFAULT_IMAGE_RESOLUTION_LABEL)
-        self.depth_var = tk.StringVar(value="1")
+        self.workspace_visual_preferences_path = get_workspace_visual_preferences_path()
+        self._workspace_visual_preferences = load_workspace_visual_preferences(
+            self.workspace_visual_preferences_path
+        )
+        self._active_visual_preferences_mode = "random"
+        # The selected generator workspace is navigation state, separate from
+        # current_image_type, which continues to describe the image in the preview.
+        self._active_generator_workspace = "random"
+        self.color_depth_preferences_path = get_color_depth_preferences_path()
+        self._color_depth_by_mode = load_color_depth_preferences(
+            self.color_depth_preferences_path
+        )
+        self._active_color_depth_mode = "random"
+        self.depth_var = tk.StringVar(value=str(self._color_depth_by_mode["random"]))
         self.fractal_type_var = tk.StringVar(value=DEFAULT_FRACTAL_TYPE)
         self.bilinear_var = tk.BooleanVar(value=False)  # Retained internally for older render helpers.
         self.screen_effect_var = tk.StringVar(value="None")
         self.applied_screen_effect = "None"
         self.screen_shape_var = tk.StringVar(value="Default")
         self.applied_screen_shape = "Default"
-        self.pixel_size_var = tk.IntVar(value=1)
+        self.pixel_size_var = tk.IntVar(
+            value=self._workspace_visual_preferences["random"]["pixel_doubling"]
+        )
         self.random_pixel_width_var = tk.BooleanVar(value=False)
         self.random_pixel_height_var = tk.BooleanVar(value=False)
         (self.pixel_width_probabilities, self.pixel_height_probabilities) = (
@@ -7273,8 +7505,12 @@ class RandomPixelGenerator:
         self._pixel_probability_scales = {"width": [], "height": []}
         self._pixel_probability_value_labels = {"width": [], "height": []}
         self._pixel_probability_updating = False
-        self.grayscale_var = tk.BooleanVar(value=False)
-        self.pixel_size_label_var = tk.StringVar(value="1×1")
+        self.grayscale_var = tk.BooleanVar(
+            value=self._workspace_visual_preferences["random"]["grayscale"]
+        )
+        self.pixel_size_label_var = tk.StringVar(
+            value=f"{self.pixel_size_var.get()}×{self.pixel_size_var.get()}"
+        )
         self.fps_index_var = tk.IntVar(value=1)  # 0=30, 1=60, 2=120 FPS
         self.fps_label_var = tk.StringVar(value=f"{VIDEO_DEFAULT_FPS} FPS")
         self.duration_var = tk.IntVar(value=VIDEO_DEFAULT_SECONDS)
@@ -7306,224 +7542,279 @@ class RandomPixelGenerator:
             value="Ready — 1920 × 1080, 1-bit black and white."
         )
 
-        # Keep the image geometry controls together in a left-to-right order:
-        # Resolution -> Color depth -> Pixel doubling.
-        settings_frame = ttk.LabelFrame(root, text="Image Generation & Appearance", padding=(12, 8, 12, 8))
-        settings_frame.pack(fill="x", padx=10, pady=(6, 4))
+        # ------------------------------------------------------------------
+        # RPG Studio workspace.  The renderer/export engine below this UI is
+        # intentionally kept separate from the presentation layer.
+        # ------------------------------------------------------------------
+        studio_shell = ttk.Frame(root, padding=(14, 10, 14, 4))
+        studio_shell.pack(fill="both", expand=True)
 
-        ttk.Label(settings_frame, text="Resolution:").grid(
-            row=0, column=0, padx=(0, 5), sticky="w"
+        # Left workspace rail.
+        self.workspace_rail = ttk.Frame(
+            studio_shell, padding=(12, 14), width=174, style="StudioSidebar.TFrame"
         )
+        self.workspace_rail.pack(side="left", fill="y", padx=(0, 12))
+        self.workspace_rail.pack_propagate(False)
+        ttk.Label(
+            self.workspace_rail, text="RPG", style="StudioLogo.TLabel"
+        ).pack(anchor="w")
+        ttk.Label(
+            self.workspace_rail, text="CREATIVE STUDIO", style="StudioEyebrow.TLabel"
+        ).pack(anchor="w", pady=(0, 26))
+        ttk.Label(
+            self.workspace_rail, text="WORKSPACES", style="StudioSection.TLabel"
+        ).pack(anchor="w", pady=(0, 8))
+        self.pixel_workspace_button = ttk.Button(
+            self.workspace_rail, text="▦  Pixel Generator", command=self.show_pixel_workspace,
+            style="StudioNav.TButton",
+        )
+        self.pixel_workspace_button.pack(fill="x", pady=3)
+        self.fractal_workspace_button = ttk.Button(
+            self.workspace_rail, text="✧  Fractal Generator", command=self.show_fractal_workspace,
+            style="StudioNav.TButton",
+        )
+        self.fractal_workspace_button.pack(fill="x", pady=3)
+        self.animation_workspace_button = ttk.Button(
+            self.workspace_rail, text="◷  Animation Studio", command=self.open_fractal_animation_studio,
+            style="StudioNav.TButton",
+        )
+        self.animation_workspace_button.pack(fill="x", pady=3)
+        ttk.Separator(self.workspace_rail).pack(fill="x", pady=(20, 14))
+        ttk.Label(
+            self.workspace_rail, text="TOOLS", style="StudioSection.TLabel"
+        ).pack(anchor="w", pady=(0, 8))
+        self.palette_workspace_button = ttk.Button(
+            self.workspace_rail, text="▤  Color Palettes", command=self.open_palette_editor,
+            style="StudioUtility.TButton",
+        )
+        self.palette_workspace_button.pack(fill="x", pady=3)
+        self.gallery_workspace_button = ttk.Button(
+            self.workspace_rail, text="▧  Fractal Gallery", command=self.open_fractal_gallery,
+            style="StudioUtility.TButton",
+        )
+        self.gallery_workspace_button.pack(fill="x", pady=3)
+        ttk.Label(
+            self.workspace_rail,
+            text="PROCEDURAL ART\nCreate · Explore · Generate",
+            style="StudioRailFooter.TLabel", justify="left",
+        ).pack(side="bottom", anchor="w", pady=(12, 0))
+
+        # Right inspector is packed before the expandable center column so it
+        # retains a stable width while the preview gets all remaining space.
+        self.inspector = ttk.Frame(
+            studio_shell, padding=(14, 12), width=354, style="StudioSidebar.TFrame"
+        )
+        self.inspector.pack(side="right", fill="y", padx=(12, 0))
+        self.inspector.pack_propagate(False)
+        ttk.Label(
+            self.inspector, text="GENERATION", style="StudioSection.TLabel"
+        ).pack(anchor="w", pady=(0, 10))
+
+        output_card = ttk.LabelFrame(
+            self.inspector, text="Output", padding=(10, 9), style="StudioCard.TLabelframe"
+        )
+        output_card.pack(fill="x", pady=(0, 10))
+        ttk.Label(output_card, text="Resolution", style="StudioField.TLabel").pack(anchor="w")
         self.resolution_combo = ttk.Combobox(
-            settings_frame,
-            textvariable=self.resolution_var,
-            values=IMAGE_RESOLUTION_LABELS,
-            width=24,
-            state="readonly",
+            output_card, textvariable=self.resolution_var, values=IMAGE_RESOLUTION_LABELS,
+            width=25, state="readonly",
         )
-        self.resolution_combo.grid(row=0, column=1, padx=(0, 12), sticky="w")
+        self.resolution_combo.pack(fill="x", pady=(3, 9))
         self.resolution_combo.bind("<<ComboboxSelected>>", self._on_resolution_change)
-
-        ttk.Label(settings_frame, text="Color depth:").grid(
-            row=0, column=2, padx=(0, 5), sticky="w"
-        )
+        ttk.Label(output_card, text="Color depth", style="StudioField.TLabel").pack(anchor="w")
+        depth_row = ttk.Frame(output_card, style="StudioCardContent.TFrame")
+        depth_row.pack(fill="x", pady=(3, 2))
         self.depth_combo = ttk.Combobox(
-            settings_frame,
-            textvariable=self.depth_var,
-            values=[str(bit) for bit in COLOR_DEPTH_OPTIONS],
-            width=5,
-            state="readonly",
+            depth_row, textvariable=self.depth_var,
+            values=[str(bit) for bit in COLOR_DEPTH_OPTIONS], width=7, state="readonly",
         )
-        self.depth_combo.grid(row=0, column=3, padx=(0, 4), sticky="w")
+        self.depth_combo.pack(side="left")
         self.depth_combo.bind("<<ComboboxSelected>>", self._on_depth_change)
-        ttk.Label(settings_frame, text="bits").grid(
-            row=0, column=4, padx=(0, 14), sticky="w"
+        ttk.Label(depth_row, text="bits", style="StudioCardMuted.TLabel").pack(side="left", padx=(7, 0))
+        self.grayscale_check = ttk.Checkbutton(
+            output_card, text="Grayscale", variable=self.grayscale_var,
+            command=self._on_grayscale_change, style="StudioCard.TCheckbutton",
         )
+        self.grayscale_check.pack(anchor="w", pady=(8, 0))
 
-        ttk.Label(settings_frame, text="Pixel doubling:").grid(
-            row=0, column=5, padx=(0, 3), sticky="w"
+        pixel_card = ttk.LabelFrame(
+            self.inspector, text="Pixel Structure", padding=(10, 9), style="StudioCard.TLabelframe"
         )
+        pixel_card.pack(fill="x", pady=(0, 10))
+        pixel_scale_header = ttk.Frame(pixel_card, style="StudioCardContent.TFrame")
+        pixel_scale_header.pack(fill="x")
+        ttk.Label(pixel_scale_header, text="Pixel doubling", style="StudioField.TLabel").pack(side="left")
+        ttk.Label(
+            pixel_scale_header, textvariable=self.pixel_size_label_var,
+            style="StudioValue.TLabel",
+        ).pack(side="right")
         self.pixel_size_scale = tk.Scale(
-            settings_frame,
-            variable=self.pixel_size_var,
-            from_=1,
-            to=32,
-            resolution=1,
-            orient="horizontal",
-            showvalue=False,
-            length=340,
+            pixel_card, variable=self.pixel_size_var, from_=1, to=32, resolution=1,
+            orient="horizontal", showvalue=False, length=275, width=13,
+            sliderlength=18, highlightthickness=0, borderwidth=0,
             command=self._on_pixel_size_change,
         )
-        self.pixel_size_scale.grid(row=0, column=6, padx=(3, 4), sticky="w")
-        ttk.Label(settings_frame, text="1×1").grid(
-            row=0, column=7, padx=(0, 4), sticky="w"
-        )
+        self.pixel_size_scale.pack(fill="x", pady=(0, 1))
         ttk.Label(
-            settings_frame, textvariable=self.pixel_size_label_var, width=5
-        ).grid(row=0, column=8, padx=(0, 4), sticky="w")
-        ttk.Label(settings_frame, text="32×32").grid(
-            row=0, column=9, padx=(0, 12), sticky="w"
-        )
-        self.grayscale_check = ttk.Checkbutton(
-            settings_frame,
-            text="Grayscale",
-            variable=self.grayscale_var,
-            command=self._on_grayscale_change,
-        )
-        self.grayscale_check.grid(row=0, column=10, padx=(0, 8), sticky="w")
-
-        # Keep the generation/export actions together. The Fractal type and
-        # renderer/codec/effects controls continue on the same row, immediately
-        # to the right of Export GIF.
-        actions_frame = ttk.LabelFrame(settings_frame, text="Generate & Export", padding=(8, 5))
-        actions_frame.grid(row=1, column=0, columnspan=16, sticky="ew", pady=(8, 2))
-        primary_actions_frame = ttk.Frame(actions_frame)
-        primary_actions_frame.pack(side="top", fill="x")
-
-        self.generate_button = ttk.Button(
-            primary_actions_frame, text="Generate Random Image", command=self.generate_image, style="primary.TButton"
-        )
-        self.generate_button.pack(side="left", padx=(0, 5))
-
-        self.fractal_button = ttk.Button(
-            primary_actions_frame, text="Generate Random Fractal", command=self.generate_fractal, style="success.TButton"
-        )
-        self.fractal_button.pack(side="left", padx=(0, 7))
-
-        self.save_button = ttk.Button(
-            primary_actions_frame, text="Save PNG...", command=self.save_image, state="disabled", style="secondary.TButton"
-        )
-        self.save_button.pack(side="left", padx=(0, 4))
-
-        self.video_button = ttk.Button(
-            primary_actions_frame, text="Export Video...", command=self.export_video, style="info.TButton"
-        )
-        self.video_button.pack(side="left", padx=(0, 4))
-        self.cancel_video_button = ttk.Button(
-            primary_actions_frame, text="Cancel Export", command=self.cancel_video_export,
-            state="disabled",
-        )
-
-        self.gif_button = ttk.Button(
-            primary_actions_frame, text="Export GIF...", command=self.export_gif, style="info.TButton"
-        )
-        self.gif_button.pack(side="left", padx=(0, 9))
-        self.cancel_video_button.pack_forget()
-
-        # Put the fractal and screen-effect controls on a second row below
-        # the export buttons. Renderer and Video codec live in the expandable
-        # Animation & Export Settings panel below. Keeping every control
-        # beside the export buttons made the requested window width grow beyond
-        # the screen on large output resolutions.
-        fractal_controls_frame = ttk.Frame(actions_frame)
-        fractal_controls_frame.pack(side="top", fill="x", padx=(0, 4), pady=(5, 0))
-
-        ttk.Label(fractal_controls_frame, text="Fractal type:").pack(side="left", padx=(0, 4))
-        self.fractal_type_combo = ttk.Combobox(
-            fractal_controls_frame,
-            textvariable=self.fractal_type_var,
-            values=FRACTAL_TYPE_OPTIONS,
-            width=20,
-            state="readonly",
-        )
-        self.fractal_type_combo.pack(side="left", padx=(0, 9))
-        self.fractal_type_combo.bind(
-            "<<ComboboxSelected>>", self._on_fractal_type_change
-        )
-
-        # Renderer and video codec are configured in the expandable
-        # Animation & Export Settings panel below, keeping the main action row
-        # focused on generation type and screen effects.
-
-        # The screen-effects menu remains on the main action row, next to the
-        # Fractal type selector for quick access.
-        ttk.Label(fractal_controls_frame, text="Screen effects:").pack(side="left", padx=(0, 4))
-        self.effect_combo = ttk.Combobox(
-            fractal_controls_frame,
-            textvariable=self.screen_effect_var,
-            values=SCREEN_EFFECT_OPTIONS,
-            width=20,
-            state="readonly",
-        )
-        self.effect_combo.pack(side="left", padx=(0, 5))
-        self.apply_effect_button = ttk.Button(
-            fractal_controls_frame, text="Apply Effect", command=self._on_screen_effect_apply
-        )
-        self.apply_effect_button.pack(side="left", padx=(0, 7))
-
-        ttk.Label(fractal_controls_frame, text="Screen shape:").pack(side="left", padx=(0, 4))
-        self.screen_shape_combo = ttk.Combobox(
-            fractal_controls_frame,
-            textvariable=self.screen_shape_var,
-            values=SCREEN_SHAPE_OPTIONS,
-            width=9,
-            state="readonly",
-        )
-        self.screen_shape_combo.pack(side="left", padx=(0, 7))
-        self.screen_shape_combo.bind(
-            "<<ComboboxSelected>>", self._on_screen_shape_change
-        )
-
-        self.reset_view_button = ttk.Button(
-            fractal_controls_frame,
-            text="Reset View",
-            command=self.reset_fractal_view,
-            state="disabled",
-        )
-        self.reset_view_button.pack(side="left", padx=(0, 4))
-
-        # Place the independent random pixel-dimension switches at the end
-        # of the existing processing row so the main settings bar stays
-        # within the window width without reducing the pixel-doubling slider.
+            pixel_card, text="1×1                                      32×32",
+            style="StudioCardMuted.TLabel",
+        ).pack(fill="x")
+        ttk.Separator(pixel_card).pack(fill="x", pady=(10, 8))
+        ttk.Label(pixel_card, text="Random pixel dimensions", style="StudioField.TLabel").pack(anchor="w")
+        dimension_checks = ttk.Frame(pixel_card, style="StudioCardContent.TFrame")
+        dimension_checks.pack(fill="x", pady=(5, 2))
         self.pixel_width_check = ttk.Checkbutton(
-            fractal_controls_frame,
-            text="Pixel width 1–4",
-            variable=self.random_pixel_width_var,
-            command=self._on_pixel_width_change,
+            dimension_checks, text="Width 1–4", variable=self.random_pixel_width_var,
+            command=self._on_pixel_width_change, style="StudioCard.TCheckbutton",
         )
-        self.pixel_width_check.pack(side="left", padx=(2, 1))
+        self.pixel_width_check.pack(side="left", expand=True, anchor="w")
         self.pixel_height_check = ttk.Checkbutton(
-            fractal_controls_frame,
-            text="Pixel height 1–4",
-            variable=self.random_pixel_height_var,
-            command=self._on_pixel_height_change,
+            dimension_checks, text="Height 1–4", variable=self.random_pixel_height_var,
+            command=self._on_pixel_height_change, style="StudioCard.TCheckbutton",
         )
-        self.pixel_height_check.pack(side="left", padx=(1, 0))
+        self.pixel_height_check.pack(side="left", expand=True, anchor="w")
         self.pixel_probability_button = ttk.Button(
-            fractal_controls_frame,
-            text="Probabilities...", width=12,
-            command=self.show_pixel_probability_settings,
+            pixel_card, text="Edit probability distributions…",
+            command=self.show_pixel_probability_settings, style="StudioUtility.TButton",
         )
-        self.pixel_probability_button.pack(side="left", padx=(7, 0))
+        self.pixel_probability_button.pack(fill="x", pady=(7, 0))
 
-        # Explain the special 1x1 random-video limit only when it applies.
-        # This is separate from the shared resolution selector so high-resolution
-        # random images/PNGs and all fractal work remain available.
+        appearance_card = ttk.LabelFrame(
+            self.inspector, text="Appearance", padding=(10, 9), style="StudioCard.TLabelframe"
+        )
+        appearance_card.pack(fill="x", pady=(0, 10))
+        ttk.Label(appearance_card, text="Fractal family", style="StudioField.TLabel").pack(anchor="w")
+        self.fractal_type_combo = ttk.Combobox(
+            appearance_card, textvariable=self.fractal_type_var,
+            values=FRACTAL_TYPE_OPTIONS, width=25, state="readonly",
+        )
+        self.fractal_type_combo.pack(fill="x", pady=(3, 8))
+        self.fractal_type_combo.bind("<<ComboboxSelected>>", self._on_fractal_type_change)
+        ttk.Label(appearance_card, text="Screen effect", style="StudioField.TLabel").pack(anchor="w")
+        effect_row = ttk.Frame(appearance_card, style="StudioCardContent.TFrame")
+        effect_row.pack(fill="x", pady=(3, 8))
+        self.effect_combo = ttk.Combobox(
+            effect_row, textvariable=self.screen_effect_var,
+            values=SCREEN_EFFECT_OPTIONS, width=18, state="readonly",
+        )
+        self.effect_combo.pack(side="left", fill="x", expand=True)
+        self.apply_effect_button = ttk.Button(
+            effect_row, text="Apply", command=self._on_screen_effect_apply,
+            style="StudioUtility.TButton",
+        )
+        self.apply_effect_button.pack(side="left", padx=(6, 0))
+        ttk.Label(appearance_card, text="Screen shape", style="StudioField.TLabel").pack(anchor="w")
+        self.screen_shape_combo = ttk.Combobox(
+            appearance_card, textvariable=self.screen_shape_var,
+            values=SCREEN_SHAPE_OPTIONS, width=25, state="readonly",
+        )
+        self.screen_shape_combo.pack(fill="x", pady=(3, 8))
+        self.screen_shape_combo.bind("<<ComboboxSelected>>", self._on_screen_shape_change)
+        self.reset_view_button = ttk.Button(
+            appearance_card, text="Reset Fractal View", command=self.reset_fractal_view,
+            state="disabled", style="StudioUtility.TButton",
+        )
+        self.reset_view_button.pack(fill="x")
+
+        warning_frame = ttk.Frame(self.inspector)
+        warning_frame.pack(fill="x")
         self.random_video_resolution_warning = ttk.Label(
-            settings_frame,
-            text="",
-            justify="left",
-            wraplength=1100,
+            warning_frame, text="", justify="left", wraplength=310,
+            style="StudioWarning.TLabel",
         )
-        self.random_video_resolution_warning.grid(
-            row=2, column=0, columnspan=16, sticky="w", pady=(5, 0)
-        )
+        self.random_video_resolution_warning.grid(row=0, column=0, sticky="ew", pady=(4, 0))
         self.random_video_resolution_warning.grid_remove()
 
-        # Keep duration and frame-rate controls close together. Both sliders
-        # use identical track thickness and thumb dimensions so their tracks
-        # line up vertically. The duration slider is half its former length.
-        video_controls_toggle = ttk.Button(
-            root, text="Show Animation & Export Settings ▸",
-            command=lambda: self._toggle_video_controls(video_controls_frame, video_controls_toggle),
+        # Central preview and primary actions.
+        self.preview_column = ttk.Frame(studio_shell)
+        preview_column = self.preview_column
+        preview_column.pack(side="left", fill="both", expand=True)
+        preview_header = ttk.Frame(preview_column, padding=(2, 0, 2, 9))
+        preview_header.pack(fill="x")
+        preview_heading = ttk.Frame(preview_header)
+        preview_heading.pack(side="left", fill="x", expand=True)
+        self.workspace_heading_label = ttk.Label(
+            preview_heading, text="LIVE CANVAS", style="StudioSection.TLabel"
         )
-        video_controls_toggle.pack(fill="x", padx=10, pady=(4, 2))
-        video_controls_frame = ttk.LabelFrame(root, text="Animation, Rotation & Export Settings", padding=(12, 8, 12, 8))
-        # Keep the extensive export controls collapsed at startup so the image
-        # preview receives the majority of the window space.
+        self.workspace_heading_label.pack(anchor="w")
+        self.workspace_subtitle_label = ttk.Label(
+            preview_heading,
+            text="Your generated image appears here · exports retain full resolution",
+            style="StudioMuted.TLabel",
+        )
+        self.workspace_subtitle_label.pack(anchor="w", pady=(2, 0))
+        ttk.Label(
+            preview_header, text="FIT PREVIEW", style="StudioStatusPill.TLabel"
+        ).pack(side="right", anchor="center", padx=(8, 0))
+        preview_frame = ttk.Frame(preview_column, padding=1, style="StudioPreview.TFrame")
+        preview_frame.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(
+            preview_frame, background="#111923", highlightthickness=0, bd=0,
+        )
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Configure>", self.on_resize)
+        self.canvas.bind("<ButtonPress-1>", self._on_fractal_pan_start)
+        self.canvas.bind("<B1-Motion>", self._on_fractal_pan_motion)
+        self.canvas.bind("<ButtonRelease-1>", self._on_fractal_pan_end)
+        self.canvas.bind("<ButtonPress-3>", self._on_cursor_rotation_start)
+        self.canvas.bind("<B3-Motion>", self._on_cursor_rotation_motion)
+        self.canvas.bind("<ButtonRelease-3>", self._on_cursor_rotation_end)
+        self.canvas.bind("<MouseWheel>", self._on_fractal_mousewheel)
+        self.canvas.bind("<Button-4>", self._on_fractal_mousewheel_linux)
+        self.canvas.bind("<Button-5>", self._on_fractal_mousewheel_linux)
+        self.preview_bounds = None
+        self._pan_drag = None
+        self._cursor_rotation_operations = []
+        self._cursor_rotation_drag = None
+
+        primary_actions_frame = ttk.Frame(preview_column, padding=(0, 12, 0, 5))
+        primary_actions_frame.pack(fill="x")
+        self.generate_button = ttk.Button(
+            primary_actions_frame, text="Generate Pixels", command=self.generate_image,
+            style="StudioPrimary.TButton",
+        )
+        self.generate_button.pack(side="left", padx=(0, 6))
+        self.fractal_button = ttk.Button(
+            primary_actions_frame, text="Generate Fractal", command=self.generate_fractal,
+            style="StudioSecondary.TButton",
+        )
+        self.fractal_button.pack(side="left", padx=(0, 6))
+        self.save_button = ttk.Button(
+            primary_actions_frame, text="Save PNG", command=self.save_image,
+            state="disabled", style="StudioUtility.TButton",
+        )
+        self.save_button.pack(side="left", padx=(0, 6))
+        self.video_button = ttk.Button(
+            primary_actions_frame, text="Export Video", command=self.export_video,
+            style="StudioUtility.TButton",
+        )
+        self.video_button.pack(side="left", padx=(0, 6))
+        self.cancel_video_button = ttk.Button(
+            primary_actions_frame, text="Cancel Export", command=self.cancel_video_export,
+            state="disabled", style="StudioDanger.TButton",
+        )
+        self.gif_button = ttk.Button(
+            primary_actions_frame, text="Export GIF", command=self.export_gif,
+            style="StudioUtility.TButton",
+        )
+        self.gif_button.pack(side="left")
+        self.cancel_video_button.pack_forget()
+
+        # The advanced controls remain a full-width, expandable drawer so
+        # their longer sliders never squeeze the main inspector or preview.
+        self.video_controls_toggle = ttk.Button(
+            root, text="＋  Advanced Animation & Export Settings",
+            command=lambda: self._toggle_video_controls(
+                self.video_controls_frame, self.video_controls_toggle
+            ), style="StudioDrawer.TButton",
+        )
+        self.video_controls_toggle.pack(fill="x", padx=14, pady=(5, 3))
+        video_controls_frame = ttk.LabelFrame(
+            root, text="Animation, Rotation & Export Settings",
+            padding=(12, 8, 12, 8), style="StudioCard.TLabelframe",
+        )
         video_controls_frame.pack_forget()
         self.video_controls_frame = video_controls_frame
-        self.video_controls_toggle = video_controls_toggle
 
         renderer_codec_frame = ttk.Frame(video_controls_frame)
         renderer_codec_frame.grid(row=0, column=0, columnspan=7, sticky="w", pady=(0, 8))
@@ -7719,46 +8010,25 @@ class RandomPixelGenerator:
         self._sync_rotation_direction_control_height()
 
         self.progress = ttk.Progressbar(
-            root, orient="horizontal", mode="determinate", maximum=self.current_video_frames
+            root, orient="horizontal", mode="determinate", maximum=self.current_video_frames,
+            style="Studio.Horizontal.TProgressbar",
         )
-        self.progress.pack(fill="x", padx=12, pady=(0, 5))
+        self.progress.pack(fill="x", padx=14, pady=(3, 2))
         self.progress.pack_forget()
 
-        self.status_label = ttk.Label(root, textvariable=self.status_var, padding=(14, 2, 14, 8))
-        self.status_label.pack(anchor="w")
-
-        preview_frame = ttk.LabelFrame(root, text="Image Preview", padding=(6, 6))
-        # Re-pack before status so the preview is the dominant visual area.
-        preview_frame.pack(fill="both", expand=True, padx=10, pady=(2, 8), before=self.status_label)
-        self.canvas = tk.Canvas(
-            preview_frame, background="#282828", highlightthickness=0
+        self.status_label = ttk.Label(
+            root, textvariable=self.status_var, padding=(16, 6, 16, 8),
+            style="StudioStatus.TLabel",
         )
-        self.canvas.pack(fill="both", expand=True)
-        self.canvas.bind("<Configure>", self.on_resize)
-        self.canvas.bind("<ButtonPress-1>", self._on_fractal_pan_start)
-        self.canvas.bind("<B1-Motion>", self._on_fractal_pan_motion)
-        self.canvas.bind("<ButtonRelease-1>", self._on_fractal_pan_end)
-        self.canvas.bind("<ButtonPress-3>", self._on_cursor_rotation_start)
-        self.canvas.bind("<B3-Motion>", self._on_cursor_rotation_motion)
-        self.canvas.bind("<ButtonRelease-3>", self._on_cursor_rotation_end)
-        self.canvas.bind("<MouseWheel>", self._on_fractal_mousewheel)
-        self.canvas.bind("<Button-4>", self._on_fractal_mousewheel_linux)
-        self.canvas.bind("<Button-5>", self._on_fractal_mousewheel_linux)
-        self.preview_bounds = None
-        self._pan_drag = None
-        self._cursor_rotation_operations = []
-        self._cursor_rotation_drag = None
+        self.status_label.pack(fill="x", anchor="w")
         self.pixel_interaction_hint = ttk.Label(
             root,
             text=(
-                "Mouse wheel: change pixel doubling.  Left-drag: pan the image; "
-                "newly exposed areas get fresh random pixels.  Right-drag left/right: "
-                "rotate the image around the cursor in 10° steps per 10 pixels; "
-                "the screen mask stays fixed."
+                "Mouse wheel: change pixel doubling   ·   Left-drag: pan   ·   "
+                "Right-drag: rotate   ·   Screen mask stays fixed"
             ),
-            anchor="center",
-            justify="center",
-            padding=(10, 2, 10, 6),
+            anchor="center", justify="center", padding=(10, 3, 10, 7),
+            style="StudioMuted.TLabel",
         )
         self.pixel_interaction_hint.pack(fill="x", before=self.status_label)
 
@@ -7777,18 +8047,103 @@ class RandomPixelGenerator:
         self.root.after(100, self._poll_animation_result)
 
     def _toggle_video_controls(self, frame, button):
-        """Show or hide the advanced animation/export settings panel."""
+        """Show or hide advanced settings, then refit the preview workspace."""
         if frame.winfo_manager():
             frame.pack_forget()
-            button.configure(text="Show Animation & Export Settings ▸")
+            button.configure(text="＋  Advanced Animation & Export Settings")
         else:
             frame.pack(fill="x", padx=10, pady=(4, 6), after=button)
-            button.configure(text="Hide Animation & Export Settings ▾")
+            button.configure(text="−  Hide Advanced Settings")
+        # The drawer consumes vertical space from the preview canvas. Refit the
+        # horizontal window width so the preview remains aspect-matched either
+        # way, without changing the selected output or export dimensions.
+        try:
+            self.root.update_idletasks()
+            self.resize_window_to_image(
+                int(self.width_var.get()), int(self.height_var.get())
+            )
+        except (tk.TclError, TypeError, ValueError):
+            pass
+
+    def _configure_studio_styles(self):
+        """Apply a restrained RPG Studio visual system on top of ttkbootstrap."""
+        try:
+            colors = self.theme_style.colors
+            configure = getattr(self.theme_style, "configure", None)
+            if not callable(configure):
+                return
+            configure("StudioHeader.TLabel", font=("Segoe UI", 17, "bold"), foreground=colors.fg)
+            configure("StudioLogo.TLabel", font=("Segoe UI", 26, "bold"), foreground="#62D6F2")
+            configure("StudioEyebrow.TLabel", font=("Segoe UI", 8, "bold"), foreground=colors.secondary)
+            configure("StudioSection.TLabel", font=("Segoe UI", 8, "bold"), foreground="#69CFEA")
+            configure("StudioField.TLabel", font=("Segoe UI", 9, "bold"), foreground=colors.fg, background=colors.inputbg)
+            configure("StudioMuted.TLabel", font=("Segoe UI", 8), foreground=colors.secondary, background=colors.bg)
+            configure("StudioCardMuted.TLabel", font=("Segoe UI", 8), foreground=colors.secondary, background=colors.inputbg)
+            configure("StudioValue.TLabel", font=("Segoe UI", 9, "bold"), foreground="#69CFEA", background=colors.inputbg)
+            configure("StudioRailFooter.TLabel", font=("Segoe UI", 8), foreground=colors.secondary)
+            configure("StudioStatus.TLabel", font=("Segoe UI", 8), foreground=colors.secondary)
+            configure("StudioStatusPill.TLabel", font=("Segoe UI", 8, "bold"), foreground="#78D6B0", padding=(9, 4))
+            configure("StudioWarning.TLabel", font=("Segoe UI", 8), foreground=getattr(colors, "warning", colors.secondary))
+            configure(
+                "StudioCard.TLabelframe", padding=8, background=colors.inputbg,
+                bordercolor=colors.border, lightcolor=colors.border, darkcolor=colors.border,
+            )
+            configure(
+                "StudioCard.TLabelframe.Label", font=("Segoe UI", 9, "bold"),
+                foreground=colors.fg, background=colors.inputbg,
+            )
+            configure("StudioCardContent.TFrame", background=colors.inputbg)
+            configure("StudioCard.TCheckbutton", background=colors.inputbg, foreground=colors.fg)
+            configure("StudioPreview.TFrame", relief="solid", borderwidth=1, background="#111923")
+            configure("StudioSidebar.TFrame", relief="flat", background=colors.bg)
+            configure(
+                "StudioPrimary.TButton", font=("Segoe UI", 10, "bold"), padding=(14, 10),
+                background="#147C99", foreground="#F4FBFF", bordercolor="#147C99",
+            )
+            configure(
+                "StudioSecondary.TButton", font=("Segoe UI", 9, "bold"), padding=(12, 10),
+                background="#26384A", foreground="#E8F1F7", bordercolor="#354B60",
+            )
+            configure(
+                "StudioUtility.TButton", font=("Segoe UI", 9), padding=(10, 9),
+                background=colors.inputbg, foreground=colors.fg,
+            )
+            configure(
+                "StudioDanger.TButton", font=("Segoe UI", 9, "bold"), padding=(10, 9),
+                background="#713C49", foreground="#FFF5F6", bordercolor="#713C49",
+            )
+            configure(
+                "StudioNav.TButton", font=("Segoe UI", 9, "bold"), padding=(9, 10),
+                anchor="w", background=colors.bg, foreground=colors.fg,
+            )
+            configure(
+                "StudioNavActive.TButton", font=("Segoe UI", 9, "bold"), padding=(9, 10),
+                anchor="w", background="#173746", foreground="#77DDF6",
+                bordercolor="#24556B",
+            )
+            configure(
+                "StudioDrawer.TButton", font=("Segoe UI", 9, "bold"), padding=(8, 7),
+                anchor="w", background=colors.inputbg, foreground=colors.fg,
+            )
+            map_style = getattr(self.theme_style, "map", None)
+            if callable(map_style):
+                map_style("StudioPrimary.TButton", background=[("pressed", "#105F78"), ("active", "#2094B3")])
+                map_style("StudioSecondary.TButton", background=[("pressed", "#1D2B3B"), ("active", "#304B62")])
+                map_style("StudioNav.TButton", background=[("pressed", colors.inputbg), ("active", colors.inputbg)])
+        except Exception:
+            # A custom or older ttkbootstrap theme must never block startup.
+            pass
 
     def _create_menu(self):
-        """Create Fractal Tools, Themes and About menus at the right end."""
-        self.menu_bar = ttk.Frame(self.root, padding=(8, 2, 12, 2))
+        """Create the RPG Studio header and the existing application menus."""
+        self.menu_bar = ttk.Frame(self.root, padding=(16, 9, 16, 8))
         self.menu_bar.pack(fill="x")
+        brand = ttk.Frame(self.menu_bar)
+        brand.pack(side="left", fill="x", expand=True)
+        ttk.Label(brand, text="RPG STUDIO", style="StudioHeader.TLabel").pack(side="left")
+        ttk.Label(
+            brand, text="  /  RANDOM PIXEL GENERATOR", style="StudioEyebrow.TLabel"
+        ).pack(side="left", padx=(8, 0), pady=(5, 0))
 
         self.fractal_tools_menu = tk.Menu(self.root, tearoff=0)
         self.fractal_tools_menu.add_command(
@@ -7818,8 +8173,7 @@ class RandomPixelGenerator:
         )
         self.fractal_tools_menu.add_separator()
         self.fractal_tools_menu.add_command(
-            label="Fractal Animation Studio...",
-            command=self.open_fractal_animation_studio,
+            label="Fractal Animation Studio...", command=self.open_fractal_animation_studio,
         )
 
         self.palette_menu = tk.Menu(self.root, tearoff=0)
@@ -7833,8 +8187,7 @@ class RandomPixelGenerator:
             for mode in THEME_MODES:
                 theme_name = f"{family_name}-{mode}"
                 family_menu.add_radiobutton(
-                    label=f"{family_label} {mode.title()}",
-                    variable=self.theme_var,
+                    label=f"{family_label} {mode.title()}", variable=self.theme_var,
                     value=theme_name,
                     command=lambda selected=theme_name: self.apply_theme(selected),
                 )
@@ -7850,20 +8203,16 @@ class RandomPixelGenerator:
         self.palette_menu_button = ttk.Menubutton(
             self.menu_bar, text="Palettes", menu=self.palette_menu
         )
-
         self.about_menu = tk.Menu(self.root, tearoff=0)
         self._native_theme_menus.append(self.about_menu)
-        self.about_menu.add_command(
-            label="Pixel Generator V1.7", command=self.show_about
-        )
+        self.about_menu.add_command(label="Pixel Generator V1.7.8", command=self.show_about)
         self.about_menu_button = ttk.Menubutton(
             self.menu_bar, text="About", menu=self.about_menu
         )
-        # Keep Themes directly beside About, with Fractal Tools to their left.
         self.about_menu_button.pack(side="right")
-        self.themes_menu_button.pack(side="right", padx=(0, 8))
-        self.palette_menu_button.pack(side="right", padx=(0, 8))
-        self.fractal_tools_menu_button.pack(side="right", padx=(0, 8))
+        self.themes_menu_button.pack(side="right", padx=(0, 7))
+        self.palette_menu_button.pack(side="right", padx=(0, 7))
+        self.fractal_tools_menu_button.pack(side="right", padx=(0, 7))
         self.root.bind("<Control-z>", lambda _event: self.undo_fractal_navigation())
         self.root.bind("<Control-y>", lambda _event: self.redo_fractal_navigation())
         self._apply_classic_widget_theme()
@@ -7932,7 +8281,7 @@ class RandomPixelGenerator:
         if canvas is not None:
             try:
                 canvas.configure(
-                    background=colors.bg,
+                    background=getattr(self, "preview_canvas_bg", "#111923"),
                     highlightbackground=colors.border,
                     highlightcolor=colors.border,
                 )
@@ -7966,6 +8315,7 @@ class RandomPixelGenerator:
             self.theme_style.theme_use(theme_name)
             self.current_theme = theme_name
             self.theme_var.set(theme_name)
+            self._configure_studio_styles()
             self._sync_rotation_direction_control_height()
             self._apply_classic_widget_theme()
             save_theme_preference(theme_name, self.theme_preference_path)
@@ -7999,7 +8349,7 @@ class RandomPixelGenerator:
 
         ttk.Label(
             content,
-            text="Pixel Generator V1.7",
+            text="Pixel Generator V1.7.8",
             font=("Segoe UI", 11, "bold"),
         ).pack(anchor="center", pady=(0, 10))
 
@@ -8093,12 +8443,25 @@ class RandomPixelGenerator:
         self.width_var.set(str(width))
         self.height_var.set(str(height))
 
-        # _start_image_generation resizes the main window immediately before
-        # launching the worker, and regenerates the current image/fractal type.
-        if self.current_image_type == "fractal":
-            self._render_fractal_view(self.current_fractal_view_state)
-        else:
+        # Apply changes only to the selected workspace. If its content is not
+        # currently displayed, keep the existing preview untouched and use the
+        # new dimensions on the next explicit Generate action.
+        active_workspace = getattr(
+            self, "_active_generator_workspace", self.current_image_type
+        )
+        if active_workspace == "fractal":
+            if self.current_image_type == "fractal":
+                self._render_fractal_view(self.current_fractal_view_state)
+            else:
+                self.status_var.set(
+                    "Resolution saved for Fractal Generator. Click Generate Fractal to render it."
+                )
+        elif self.current_image_type == "random":
             self.generate_image()
+        else:
+            self.status_var.set(
+                "Resolution saved for Random Pixel Generator. Click Generate Pixels to render it."
+            )
 
     def _render_fractal_view(self, view_state):
         """Re-render the current fractal using the supplied saved viewport."""
@@ -8195,17 +8558,25 @@ class RandomPixelGenerator:
         self._commit_fractal_view(reset_fractal_view_state(self.current_fractal_view_state))
 
     def _set_pixel_interaction_hint_visible(self, image_type):
-        """Show wheel/drag help only while the Random Pixel screen is active."""
+        """Show wheel/drag help only for Random Pixel and refit the preview."""
         hint = getattr(self, "pixel_interaction_hint", None)
         if hint is None:
             return
+        changed = False
         try:
             if image_type == "random":
                 if hint.winfo_manager() != "pack":
                     hint.pack(fill="x", before=self.status_label)
+                    changed = True
             elif hint.winfo_manager():
                 hint.pack_forget()
-        except tk.TclError:
+                changed = True
+            if changed and self._window_geometry_initialized:
+                self.root.update_idletasks()
+                self.resize_window_to_image(
+                    int(self.width_var.get()), int(self.height_var.get())
+                )
+        except (tk.TclError, TypeError, ValueError):
             # A screen transition during application shutdown should be harmless.
             pass
 
@@ -8523,6 +8894,238 @@ class RandomPixelGenerator:
         ):
             self._render_fractal_view(self.current_fractal_view_state)
 
+    def show_pixel_workspace(self):
+        """Select the Random Pixel workspace without generating new content."""
+        return self._switch_generator_workspace("random")
+
+    def show_fractal_workspace(self):
+        """Select the Fractal workspace without generating new content."""
+        return self._switch_generator_workspace("fractal")
+
+    def _switch_generator_workspace(self, image_type):
+        """Switch the visible generator context while preserving the current preview.
+
+        Navigation is deliberately separate from generation: only the central
+        Generate Pixels / Generate Fractal actions create new content.
+        """
+        target_mode = "fractal" if image_type == "fractal" else "random"
+        if any(bool(getattr(self, name, False)) for name in (
+            "is_generating", "is_exporting_video", "is_exporting_gif",
+            "is_batch_generating", "is_exporting_animation",
+        )):
+            return False
+
+        # Capture the outgoing controls, then load the target workspace's
+        # independent color-depth, grayscale, and pixel-doubling preferences.
+        self._remember_color_depth_selection()
+        self._remember_workspace_visual_preferences()
+        self._activate_color_depth_mode(target_mode)
+        self._activate_workspace_visual_preferences(target_mode)
+        self._active_generator_workspace = target_mode
+        self._update_workspace_navigation_state()
+        self._update_workspace_control_states(busy=False)
+
+        # Keep the existing image exactly as it is. This is a navigation action,
+        # not a hidden Generate operation or a preview refresh.
+        current_image_type = getattr(self, "current_image_type", None)
+        if getattr(self, "image", None) is None:
+            message = (
+                "Fractal workspace selected. Click Generate Fractal to create content."
+                if target_mode == "fractal" else
+                "Pixel workspace selected. Click Generate Pixels to create content."
+            )
+            subtitle = "No preview yet · use Generate Fractal to render a fractal" if target_mode == "fractal" else "No preview yet · use Generate Pixels to create random pixel art"
+        elif current_image_type == target_mode:
+            message = (
+                "Fractal workspace selected. Existing fractal preview preserved."
+                if target_mode == "fractal" else
+                "Pixel workspace selected. Existing pixel preview preserved."
+            )
+            subtitle = "Current fractal preview · exports retain full resolution" if target_mode == "fractal" else "Current random pixel preview · exports retain full resolution"
+        else:
+            previous = "fractal" if current_image_type == "fractal" else "random pixel"
+            next_action = "Generate Fractal" if target_mode == "fractal" else "Generate Pixels"
+            message = (
+                f"{target_mode.title()} workspace selected. Existing {previous} preview preserved; "
+                f"click {next_action} to create new content."
+            )
+            subtitle = (
+                f"Showing the previous {previous} preview · click {next_action} to render this workspace"
+            )
+        if hasattr(self, "workspace_heading_label"):
+            self.workspace_heading_label.configure(
+                text="LIVE CANVAS — FRACTAL" if target_mode == "fractal"
+                else "LIVE CANVAS — RANDOM PIXEL"
+            )
+        if hasattr(self, "workspace_subtitle_label"):
+            self.workspace_subtitle_label.configure(text=subtitle)
+        if hasattr(self, "status_var"):
+            self.status_var.set(message)
+        return True
+
+    def _update_workspace_navigation_state(self):
+        """Highlight the selected workspace without changing generated content."""
+        mode = getattr(self, "_active_generator_workspace", "random")
+        pixel_style = "StudioNavActive.TButton" if mode == "random" else "StudioNav.TButton"
+        fractal_style = "StudioNavActive.TButton" if mode == "fractal" else "StudioNav.TButton"
+        for name, style in (
+            ("pixel_workspace_button", pixel_style),
+            ("fractal_workspace_button", fractal_style),
+        ):
+            control = getattr(self, name, None)
+            if control is not None:
+                control.configure(style=style)
+        # The central buttons remain the explicit content-generation actions.
+        if hasattr(self, "generate_button"):
+            self.generate_button.configure(
+                style="StudioPrimary.TButton" if mode == "random" else "StudioSecondary.TButton"
+            )
+        if hasattr(self, "fractal_button"):
+            self.fractal_button.configure(
+                style="StudioPrimary.TButton" if mode == "fractal" else "StudioSecondary.TButton"
+            )
+
+    def _update_workspace_control_states(self, busy=None):
+        """Enable only controls that belong to the selected generator workspace."""
+        if busy is None:
+            busy = any(bool(getattr(self, name, False)) for name in (
+                "is_generating", "is_exporting_video", "is_exporting_gif",
+                "is_batch_generating", "is_exporting_animation",
+            ))
+        mode = getattr(self, "_active_generator_workspace", "random")
+        for name in ("pixel_width_check", "pixel_height_check", "pixel_probability_button"):
+            control = getattr(self, name, None)
+            if control is not None:
+                control.configure(
+                    state="disabled" if busy or mode != "random" else "normal"
+                )
+        fractal_type = getattr(self, "fractal_type_combo", None)
+        if fractal_type is not None:
+            fractal_type.configure(
+                state="disabled" if busy or mode != "fractal" else "readonly"
+            )
+        reset_button = getattr(self, "reset_view_button", None)
+        if reset_button is not None:
+            can_reset = (
+                mode == "fractal"
+                and getattr(self, "current_image_type", None) == "fractal"
+                and isinstance(getattr(self, "current_fractal_view_state", None), dict)
+                and not busy
+            )
+            reset_button.configure(state="normal" if can_reset else "disabled")
+        for name in ("pixel_workspace_button", "fractal_workspace_button"):
+            control = getattr(self, name, None)
+            if control is not None:
+                control.configure(state="disabled" if busy else "normal")
+
+    def _persist_workspace_visual_preferences(self):
+        """Save independent grayscale and pixel-doubling settings per workspace."""
+        preferences = getattr(self, "_workspace_visual_preferences", None)
+        if not isinstance(preferences, dict):
+            return
+        try:
+            save_workspace_visual_preferences(
+                preferences,
+                getattr(self, "workspace_visual_preferences_path", None),
+            )
+        except OSError:
+            # Keep the current session usable even if the user profile is read-only.
+            pass
+
+    def _remember_workspace_visual_preferences(self, mode=None):
+        """Remember the visible grayscale and pixel-doubling values for one mode."""
+        preferences = getattr(self, "_workspace_visual_preferences", None)
+        if not isinstance(preferences, dict):
+            # Some isolated handlers/tests use a deliberately partial GUI object.
+            return
+        mode = mode or getattr(self, "_active_visual_preferences_mode", "random")
+        if mode not in DEFAULT_WORKSPACE_VISUAL_PREFERENCES:
+            return
+        try:
+            pixel_doubling = int(self.pixel_size_var.get())
+        except (AttributeError, TypeError, ValueError):
+            pixel_doubling = DEFAULT_WORKSPACE_VISUAL_PREFERENCES[mode]["pixel_doubling"]
+        if not 1 <= pixel_doubling <= 32:
+            pixel_doubling = DEFAULT_WORKSPACE_VISUAL_PREFERENCES[mode]["pixel_doubling"]
+        try:
+            grayscale = bool(self.grayscale_var.get())
+        except (AttributeError, tk.TclError):
+            grayscale = DEFAULT_WORKSPACE_VISUAL_PREFERENCES[mode]["grayscale"]
+        preferences[mode] = {
+            "grayscale": grayscale,
+            "pixel_doubling": pixel_doubling,
+        }
+        self._persist_workspace_visual_preferences()
+
+    def _activate_workspace_visual_preferences(self, image_type):
+        """Load the remembered grayscale and pixel size for Pixel or Fractal mode."""
+        global GRAYSCALE_MODE_ENABLED
+        target_mode = "fractal" if image_type == "fractal" else "random"
+        current_mode = getattr(self, "_active_visual_preferences_mode", "random")
+        if current_mode not in DEFAULT_WORKSPACE_VISUAL_PREFERENCES:
+            current_mode = "random"
+
+        # Save the outgoing workspace before switching its visible controls.
+        self._remember_workspace_visual_preferences(current_mode)
+        self._active_visual_preferences_mode = target_mode
+        target = self._workspace_visual_preferences.get(
+            target_mode, DEFAULT_WORKSPACE_VISUAL_PREFERENCES[target_mode]
+        )
+        pixel_doubling = int(target["pixel_doubling"])
+        grayscale = bool(target["grayscale"])
+        self.pixel_size_var.set(pixel_doubling)
+        self.pixel_size_label_var.set(f"{pixel_doubling}×{pixel_doubling}")
+        self.grayscale_var.set(grayscale)
+        GRAYSCALE_MODE_ENABLED = grayscale
+        self._pixelated_preview_cache = None
+        self._persist_workspace_visual_preferences()
+        # The 1×1 Random Pixel video-resolution rule follows the active Pixel setting.
+        self._update_random_video_resolution_restriction_ui()
+
+    def _persist_color_depth_preferences(self):
+        """Save the separate depth choices without coupling the two workspaces."""
+        try:
+            save_color_depth_preferences(
+                self._color_depth_by_mode, self.color_depth_preferences_path
+            )
+        except OSError:
+            # Keep the in-memory selections working even if the profile folder
+            # is temporarily unavailable or read-only.
+            pass
+
+    def _remember_color_depth_selection(self, mode=None):
+        """Remember the current selector value for one workspace."""
+        mode = mode or self._active_color_depth_mode
+        if mode not in DEFAULT_COLOR_DEPTH_PREFERENCES:
+            return
+        try:
+            depth = int(self.depth_var.get())
+        except (TypeError, ValueError):
+            return
+        if depth not in COLOR_DEPTH_OPTIONS:
+            return
+        self._color_depth_by_mode[mode] = depth
+        self._persist_color_depth_preferences()
+
+    def _activate_color_depth_mode(self, image_type):
+        """Switch the depth selector to the independent Pixel or Fractal value."""
+        global GRAYSCALE_COLOR_DEPTH
+        target_mode = "fractal" if image_type == "fractal" else "random"
+        current_mode = getattr(self, "_active_color_depth_mode", "random")
+        if current_mode not in DEFAULT_COLOR_DEPTH_PREFERENCES:
+            current_mode = "random"
+
+        # Capture the outgoing workspace before loading the incoming one.
+        self._remember_color_depth_selection(current_mode)
+        self._active_color_depth_mode = target_mode
+        target_depth = self._color_depth_by_mode.get(
+            target_mode, DEFAULT_COLOR_DEPTH_PREFERENCES[target_mode]
+        )
+        if str(self.depth_var.get()) != str(target_depth):
+            self.depth_var.set(str(target_depth))
+        GRAYSCALE_COLOR_DEPTH = int(target_depth)
+        self._persist_color_depth_preferences()
+
     def _on_depth_change(self, _event=None):
         """Regenerate immediately when the user selects a different color depth."""
         global GRAYSCALE_COLOR_DEPTH
@@ -8530,13 +9133,26 @@ class RandomPixelGenerator:
             GRAYSCALE_COLOR_DEPTH = int(self.depth_var.get())
         except (TypeError, ValueError):
             GRAYSCALE_COLOR_DEPTH = 1
+        self._remember_color_depth_selection()
         if (self.is_generating or self.is_exporting_video or self.is_exporting_gif
                 or self.is_batch_generating or self.is_exporting_animation):
             return
-        if self.current_image_type == "fractal":
-            self._render_fractal_view(self.current_fractal_view_state)
-        else:
+        active_workspace = getattr(
+            self, "_active_generator_workspace", self.current_image_type
+        )
+        if active_workspace == "fractal":
+            if self.current_image_type == "fractal":
+                self._render_fractal_view(self.current_fractal_view_state)
+            else:
+                self.status_var.set(
+                    "Color depth saved for Fractal Generator. Click Generate Fractal to render it."
+                )
+        elif self.current_image_type == "random":
             self.generate_image()
+        else:
+            self.status_var.set(
+                "Color depth saved for Random Pixel Generator. Click Generate Pixels to render it."
+            )
 
     def _on_pixel_size_change(self, value=None):
         """Update the label and live preview as the pixel-size slider moves."""
@@ -8544,6 +9160,7 @@ class RandomPixelGenerator:
             self.pixel_size_var.set(max(1, min(32, int(float(value)))))
         pixel_size = int(self.pixel_size_var.get())
         self.pixel_size_label_var.set(f"{pixel_size}×{pixel_size}")
+        self._remember_workspace_visual_preferences()
         self._refresh_image_preview()
         # The random-video 1x1 resolution restriction changes immediately
         # with the slider; fractal exports are deliberately unaffected.
@@ -8813,47 +9430,88 @@ class RandomPixelGenerator:
         )
 
     def resize_window_to_image(self, image_width, image_height):
-        """Keep a compact fixed-width UI and fit its height to the screen.
+        """Fit the window horizontally around the preview and both side panels.
 
-        The selected image's true output resolution is preserved. Output
-        resolution never expands the control panel horizontally; only the
-        on-screen preview is fitted to the available window area. PNG, GIF and
-        video exports still use the full selected dimensions.
+        The main window keeps its monitor-sized 95% height. Its width is based
+        on the actual preview canvas height and the selected image aspect ratio,
+        plus the measured left navigation rail, right inspector, and spacing.
+        This avoids large empty side gutters around narrower preview formats.
+        The requested width is capped by the monitor work area; full-resolution
+        output and export dimensions are never changed.
         """
+        image_width = int(image_width)
+        image_height = int(image_height)
         self.root.update_idletasks()
         work_area = detect_screen_work_area(self.root)
+        is_initial_layout = not self._window_geometry_initialized
 
-        if not self._window_geometry_initialized:
+        if is_initial_layout:
+            # First establish the full-height workspace at a generous width so
+            # Tk can lay out the sidebars and tell us the real preview height.
+            provisional = calculate_bounded_window_geometry(
+                image_width,
+                image_height,
+                work_area,
+                position=self.saved_window_position,
+                fixed_window_height=self._fixed_window_height,
+            )
+            provisional_width, provisional_height, provisional_x, provisional_y = provisional
+            self.root.geometry(
+                f"{provisional_width}x{provisional_height}+{provisional_x}+{provisional_y}"
+            )
+            self.root.update_idletasks()
+            if self._fixed_window_height is None:
+                self._fixed_window_height = int(provisional_height)
+
+        # Measure the center column after Tk has applied the current window
+        # height. Everything outside it is the combined horizontal footprint
+        # of the navigation rail, inspector, shell padding, and panel gaps.
+        self.root.update_idletasks()
+        current_root_width = max(1, int(self.root.winfo_width()))
+        current_preview_column_width = max(1, int(self.preview_column.winfo_width()))
+        non_preview_width = max(0, current_root_width - current_preview_column_width)
+        preview_height = max(1, int(self.canvas.winfo_height()))
+        minimum_preview_width = max(320, int(self.preview_column.winfo_reqwidth()))
+
+        target_window_width = calculate_preview_fit_window_width(
+            image_width,
+            image_height,
+            work_area,
+            preview_height,
+            non_preview_width,
+            minimum_preview_width=minimum_preview_width,
+        )
+
+        if is_initial_layout:
             preferred_position = self.saved_window_position
         else:
-            # When the image size changes, retain the current position if it
-            # still fits on the detected display.
-            preferred_position = (self.root.winfo_x(), self.root.winfo_y())
+            # Keep the window's horizontal center stable as the preview aspect
+            # ratio changes and the required canvas width grows or shrinks.
+            current_center_x = self.root.winfo_x() + (current_root_width / 2.0)
+            preferred_position = (
+                int(round(current_center_x - target_window_width / 2.0)),
+                int(self.root.winfo_y()),
+            )
 
-        # Establish the application width from the startup layout, then keep
-        # it fixed for every output resolution. A 4K render changes the image
-        # dimensions, not the width needed by the controls on the right.
         window_width, window_height, x, y = calculate_bounded_window_geometry(
             image_width,
             image_height,
             work_area,
             position=preferred_position,
-            fixed_window_width=self._fixed_window_width,
+            fixed_window_width=target_window_width,
             fixed_window_height=self._fixed_window_height,
         )
-
         self.root.geometry(f"{window_width}x{window_height}+{x}+{y}")
+        self.root.update_idletasks()
+
         # Never impose a minimum larger than the available work area. Allow
         # manual enlargement, but never beyond the detected desktop boundaries.
         max_client_width = max(1, work_area[2] - 16 - 24)
         max_client_height = max(1, work_area[3] - 16 - 52)
         self.root.minsize(min(520, window_width), min(360, window_height))
         self.root.maxsize(max_client_width, max_client_height)
-        if self._fixed_window_width is None:
-            self._fixed_window_width = int(window_width)
+        self._fixed_window_width = int(window_width)
         if self._fixed_window_height is None:
-            # Capture the startup workspace height once. Later resolution
-            # changes must not shrink or enlarge the application vertically.
             self._fixed_window_height = int(window_height)
         self.detected_screen_work_area = work_area
         self.detected_screen_resolution = (
@@ -8901,6 +9559,10 @@ class RandomPixelGenerator:
             self._position_save_after_id = None
         self._save_window_position()
         try:
+            self._remember_workspace_visual_preferences()
+        except (AttributeError, tk.TclError, OSError, ValueError):
+            pass
+        try:
             save_pixel_length_probabilities(
                 self.pixel_width_probabilities, self.pixel_height_probabilities
             )
@@ -8916,6 +9578,7 @@ class RandomPixelGenerator:
         """Toggle a final luminance conversion for previews and all export paths."""
         global GRAYSCALE_MODE_ENABLED, GRAYSCALE_COLOR_DEPTH
         GRAYSCALE_MODE_ENABLED = bool(self.grayscale_var.get())
+        self._remember_workspace_visual_preferences()
         try:
             GRAYSCALE_COLOR_DEPTH = int(self.depth_var.get())
         except (TypeError, ValueError):
@@ -8924,7 +9587,11 @@ class RandomPixelGenerator:
         if self.base_image is not None and not self.is_generating:
             self._refresh_image_preview()
         state = "enabled" if GRAYSCALE_MODE_ENABLED else "disabled"
-        self.status_var.set(f"Grayscale {state} for random images, fractals and exports.")
+        workspace = (
+            "Fractal Generator" if self._active_visual_preferences_mode == "fractal"
+            else "Random Pixel Generator"
+        )
+        self.status_var.set(f"Grayscale {state} for {workspace} and its exports.")
 
     def show_pixel_probability_settings(self):
         """Open independent weighted-probability controls for pixel width and height."""
@@ -9116,6 +9783,13 @@ class RandomPixelGenerator:
                 or self.is_batch_generating or self.is_exporting_animation):
             return
 
+        # Each generator owns its own remembered color depth. Switch before
+        # read_settings() so the worker receives the correct mode-specific value.
+        self._activate_color_depth_mode(image_type)
+        self._activate_workspace_visual_preferences(image_type)
+        self._active_generator_workspace = "fractal" if image_type == "fractal" else "random"
+        self._update_workspace_navigation_state()
+        self._update_workspace_control_states(busy=False)
         settings = self.read_settings()
         if settings is None:
             return
@@ -9959,9 +10633,12 @@ class RandomPixelGenerator:
             if (preset_width, preset_height) == (width, height):
                 self.resolution_var.set(label)
                 break
+        self._activate_color_depth_mode("fractal")
+        self._activate_workspace_visual_preferences("fractal")
         depth = int(record.get("depth", self.depth_var.get()))
         if depth in COLOR_DEPTH_OPTIONS:
             self.depth_var.set(str(depth))
+            self._remember_color_depth_selection("fractal")
         pixel_size = int(record.get("pixel_size", self.pixel_size_var.get()))
         if 1 <= pixel_size <= 32:
             self.pixel_size_var.set(pixel_size)
@@ -10160,8 +10837,8 @@ class RandomPixelGenerator:
         # Start with a comfortable size; repaint() will expand the height
         # to the actual requested content size after all palette controls
         # and the bottom action buttons have been created.
-        window.geometry("560x500")
-        window.resizable(False, False)
+        window.geometry("620x500")
+        window.resizable(True, True)
         depth_var = tk.StringVar(value=self.depth_var.get() if self.depth_var.get() in ("1", "2", "4") else "1")
         preset_var = tk.StringVar(value="Custom")
         name_var = tk.StringVar(value="My Palette")
@@ -10219,29 +10896,40 @@ class RandomPixelGenerator:
             # Tk font while preserving the original compact 1-bit dialog.
             window.update_idletasks()
             required_width = max(
-                560,
-                palette_frame.winfo_reqwidth() + 24,
+                620,
+                palette_frame.winfo_reqwidth() + 48,
                 window.winfo_reqwidth(),
             )
+            work_area = detect_screen_work_area(window)
+            max_dialog_width = max(520, work_area[2] - 32 - 24)
+            dialog_width = min(required_width, max_dialog_width)
             # The old fixed 430px height clipped the palette name/status
             # area and the Apply & Save / Close buttons on Windows, especially
             # with larger DPI scaling or themed fonts. Use the complete
             # requested height after the swatches have settled, while keeping
             # the dialog within the current display's usable bounds.
             required_height = max(470, window.winfo_reqheight() + 8)
-            screen_height = window.winfo_screenheight()
-            available_height = max(360, screen_height - 80)
+            available_height = max(360, work_area[3] - 80)
             dialog_height = min(required_height, available_height)
-            window.geometry(f"{required_width}x{dialog_height}")
-            # If a low-resolution display cannot fit the requested content,
-            # allow vertical resizing instead of permanently locking the
-            # bottom controls outside the visible client area.
-            window.resizable(False, required_height > available_height)
+            window.geometry(f"{dialog_width}x{dialog_height}")
+            # Keep the dialog manually resizable. When the monitor is too small
+            # for the complete swatch grid, users can enlarge it after changing
+            # display scaling/resolution rather than losing the right columns.
+            window.resizable(True, True)
             window.update_idletasks()
-            # Keep the whole dialog on-screen after it grows vertically.
-            x = max(0, min(window.winfo_x(), window.winfo_screenwidth() - required_width))
-            y = max(0, min(window.winfo_y(), screen_height - dialog_height - 40))
-            window.geometry(f"{required_width}x{dialog_height}+{x}+{y}")
+            # Center over the main window and keep the complete dialog inside
+            # the usable desktop area (excluding the taskbar on Windows).
+            parent_x = int(self.root.winfo_rootx())
+            parent_y = int(self.root.winfo_rooty())
+            parent_width = max(1, int(self.root.winfo_width()))
+            parent_height = max(1, int(self.root.winfo_height()))
+            min_x = work_area[0] + 8
+            min_y = work_area[1] + 8
+            max_x = max(min_x, work_area[0] + work_area[2] - dialog_width - 8)
+            max_y = max(min_y, work_area[1] + work_area[3] - dialog_height - 8)
+            x = max(min_x, min(parent_x + (parent_width - dialog_width) // 2, max_x))
+            y = max(min_y, min(parent_y + (parent_height - dialog_height) // 2, max_y))
+            window.geometry(f"{dialog_width}x{dialog_height}+{x}+{y}")
             # Geometry changes initiated by a native ttk combobox selection
             # can cause a transient window to lose the foreground on Windows.
             # Restore it after the current event has completely unwound.
@@ -10298,7 +10986,7 @@ class RandomPixelGenerator:
         window = tk.Toplevel(self.root)
         window.title("Custom Fractal Color Palettes")
         window.transient(self.root)
-        window.geometry("650x470")
+        window.geometry("820x500")
         window.columnconfigure(0, weight=1)
         window.columnconfigure(1, weight=1)
         window.rowconfigure(1, weight=1)
@@ -10364,6 +11052,21 @@ class RandomPixelGenerator:
                 draft[index] = color.upper()
                 refresh_stops()
                 stops_list.selection_set(index)
+
+        def edit_stop_on_double_click(event):
+            # Match the row under the pointer explicitly, so double-clicking a
+            # color value edits that value even if another row was selected
+            # before the click. Reuse edit_stop() to keep the dialog identical
+            # to the Edit Selected button.
+            index = stops_list.nearest(event.y)
+            bounds = stops_list.bbox(index) if index >= 0 else None
+            if bounds is None or not (bounds[1] <= event.y < bounds[1] + bounds[3]):
+                return "break"
+            stops_list.selection_clear(0, "end")
+            stops_list.selection_set(index)
+            stops_list.activate(index)
+            edit_stop()
+            return "break"
 
         def remove_stop():
             selection = stops_list.curselection()
@@ -10437,17 +11140,41 @@ class RandomPixelGenerator:
 
         saved_list.bind("<<ListboxSelect>>", load_saved)
         saved_list.bind("<Double-Button-1>", load_saved)
-        controls = ttk.Frame(window, padding=10)
+        # Double-clicking a color value on the right opens the same color
+        # chooser as the Edit Selected action button.
+        stops_list.bind("<Double-Button-1>", edit_stop_on_double_click)
+        controls = ttk.Frame(window, padding=(10, 8))
         controls.grid(row=4, column=0, columnspan=2, sticky="ew")
-        for text, command in (
+        palette_actions = (
             ("Add stop", add_stop), ("Edit selected", edit_stop),
             ("Remove selected", remove_stop), ("Save palette", save_palette),
             ("Apply palette", apply_palette), ("Delete palette", delete_palette),
             ("Close", window.destroy),
-        ):
-            ttk.Button(controls, text=text, command=command).pack(side="left", padx=3)
+        )
+        # Two short action rows avoid horizontal clipping on Windows systems
+        # with larger display scaling or wider themed button fonts.
+        for column in range(4):
+            controls.columnconfigure(column, weight=1, uniform="palette-action")
+        for index, (label, command) in enumerate(palette_actions):
+            row, column = divmod(index, 4)
+            ttk.Button(controls, text=label, command=command).grid(
+                row=row, column=column, padx=4, pady=3, sticky="ew"
+            )
         refresh_saved(self.active_palette_name)
         refresh_stops()
+        window.update_idletasks()
+        # Measure the dialog after its actual themed buttons have been created.
+        # This preserves enough width for both list panes and prevents controls
+        # on the right edge from being hidden by a hard-coded geometry.
+        work_area = detect_screen_work_area(window)
+        desired_width = max(820, window.winfo_reqwidth(), controls.winfo_reqwidth() + 32)
+        max_dialog_width = max(520, work_area[2] - 32 - 24)
+        dialog_width = min(desired_width, max_dialog_width)
+        dialog_height = min(max(500, window.winfo_reqheight()), max(420, work_area[3] - 72))
+        window.minsize(min(760, dialog_width), min(470, dialog_height))
+        x = work_area[0] + max(8, (work_area[2] - dialog_width) // 2)
+        y = work_area[1] + max(8, (work_area[3] - dialog_height) // 2)
+        window.geometry(f"{dialog_width}x{dialog_height}+{x}+{y}")
 
     # ------------------------------------------------------------------
     # Batch fractal generation
@@ -11181,6 +11908,8 @@ class RandomPixelGenerator:
         self.save_button.configure(
             state="normal" if self.image is not None and not busy else "disabled"
         )
+        self._update_workspace_navigation_state()
+        self._update_workspace_control_states(busy=busy)
 
     def show_preview(self):
         if self.image is None:

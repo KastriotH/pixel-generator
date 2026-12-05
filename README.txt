@@ -1,3 +1,17 @@
+RPG Studio — Dark Studio Interface (V1.7.8)
+=========================================
+
+Random Pixel Generator and Fractal Generator also retain independent Grayscale and Pixel doubling settings in `workspace_visual_preferences.json`; each restores its own last-used values when switching workspaces and after restarting the app.
+
+The main window now uses a professional studio layout: a compact left navigation rail, a large central live preview, and a right-side settings inspector. The advanced renderer, video codec, duration, GIF, and rotation controls remain available in an expandable export settings drawer. Existing generation, CPU/Numba, OpenCL, PCG64DXSM, PNG/GIF/MP4 export, and saved-preference behavior are retained. All 30 ttkbootstrap themes remain available, with Nord Dark as the default for a new profile.
+
+
+Independent workspace color depth (2026-12-04): Random Pixel Generator starts at 1-bit for a fresh profile, while Fractal Generator starts at 24-bit. Each workspace retains its own last-used value independently across mode switches and application restarts. Restoring a fractal bookmark also updates the remembered Fractal depth.
+
+Fractal palette editing update (2026-12-04): Double-click any color value in the right-side Gradient color stops list to open the same Edit gradient color chooser used by the Edit Selected button. The clicked row is selected automatically.
+
+Workspace sizing and palette dialog fix (2026-12-04): Startup width now scales to 95% of the monitor's usable horizontal area while respecting a 1450-pixel preferred minimum and safe desktop margins. The width stays fixed while output resolution changes. Both palette editors now adapt to their content; the fractal palette actions are arranged in two rows to avoid clipped buttons, and the low-bit palette editor is centered over the main window.
+
 Main-window layout update: the Image rotation slider is positioned to the left of the Rotation direction selector. The direction selector height is synchronized to the slider height and re-synchronized when the application theme changes.
 
 Random Pixel Image, Fractal, GIF & OpenCL-Accelerated H.264 / H.265 Video Generator — Windows Build
@@ -8,10 +22,10 @@ Features
 - Theme changes apply immediately without restarting the application; Nord Dark is the default
 - Selected theme is remembered between launches in a separate per-user theme_preference.json settings file
 - Themed ttk controls, menus, classic Tk sliders, preview canvas and About hyperlink follow the active palette
-- Themes menu is positioned immediately to the left of About at the far-right side of the application menu bar; About remains the rightmost menu and displays: Pixel Generator V1.7
+- Themes menu is positioned immediately to the left of About at the far-right side of the application menu bar; About remains the rightmost menu and displays: Pixel Generator V1.7.8
 - The About window includes a clickable GitHub project link that opens https://github.com/KastriotH/pixel-generator in the default web browser
 - Default image size: 1920 × 1080
-- Default color depth: 1 bit (pure black and pure white)
+- Default Random Pixel color depth: 1 bit (pure black and pure white); default Fractal color depth: 24-bit full RGB
 - Color depth selector offers exactly six choices: 1, 2, 4, 8, 16 and 24 bits; choosing a depth automatically generates a new image at that depth
 - 1, 2, 4 and 8-bit images use indexed palettes; 1-bit defaults to black and white, while 2/4-bit retain randomized palettes unless a custom palette is applied
 - 16-bit and 24-bit images use direct RGB color with the selected number of bits distributed across red, green and blue
@@ -668,3 +682,13 @@ Random pixel width/height probability controls (2026-12-03)
 - Added Reset to 25% each and persistent per-user settings.
 - CPU/Numba and OpenCL preview and export paths use weighted sampling for Random Pixel output, including PNG, GIF and MP4.
 - Regression coverage: test_pixel_length_probabilities.py, test_random_pixel_width.py, test_random_pixel_height.py and test_opencl_image_processing.py.
+
+V1.7.3 vertical workspace sizing (2026-12-04): Main window startup height used 92% of the monitor usable work area, excluding taskbar/window decorations and preserving safe margins. The initial height is independent of selected output resolution and remains stable when output presets change. Small displays are clamped to the available work area.
+
+
+V1.7.4 monitor workspace sizing (2026-12-04): Main window startup width and height now target 95% of the monitor's usable work area. Taskbar/window-decoration allowances and safe edge margins are removed before applying the ratio. The window remains centered, is clamped to smaller displays, and retains the same dimensions when output image resolution changes.
+
+V1.7.5 aspect-aware preview workspace: Main window keeps its 95% monitor-height workspace and calculates horizontal width from the live preview height and selected image aspect ratio. The measurement includes the left navigation rail, right inspector, shell padding, and panel gaps. The window is clamped to the monitor work area; same-aspect resolutions use the same width, and output/export dimensions are unchanged.
+
+
+Workspace navigation update (V1.7.8): The left Pixel Generator and Fractal Generator buttons now only switch workspaces and restore each mode's saved settings. They preserve the existing preview and never generate content. Use the central Generate Pixels or Generate Fractal button to create new content.
