@@ -1,3 +1,15 @@
+## V1.8.44 – Consistent sphere-voxel brightness across sizes (2026-12-09)
+
+The darker appearance when changing sphere voxels from size 3 to size 4 was caused by a renderer threshold, not a change in the stored palette. Small projected spheres were drawn flat, while larger spheres activated a heavy dark rim (38% brightness) and strong highlight (128%), making the same palette appear much darker. The sphere rim and highlight are now subtle (98% and 110%), preserving the rounded appearance while keeping the perceived colour brightness consistent across voxel-size changes. The Numba and Pillow rasterizers use the same shading constants.
+
+## V1.8.43 – Spatially stable 3D voxel colors across voxel sizes (2026-12-09)
+- Replaced size-dependent per-voxel color-list assignment with a deterministic, seed-based spatial color field.
+- Voxel centers map into fixed 12-pixel world-space color cells; corresponding regions retain the same color when voxel size changes and the random geometry list/count changes.
+- The same spatial identity rule applies to 1/2/4/8-bit indexed palettes and 16/24-bit true-color modes, including grayscale.
+- Palette selection uses well-mixed high hash bits to avoid a low-bit black/white imbalance.
+- Black-pixel distribution scores remain independently random per voxel so requested black percentages remain accurate.
+- A new Generate 3D Pixels operation or explicit color-depth/grayscale recolor still creates a fresh scene color seed.
+
 # RPG Studio V1.8.18 – Independent 3D video rotation axes
 
 The 3D MP4 export drawer now has separate X, Y and Z rotation sliders (0°–720°, all default 0°). The existing Y slider is shared with the legacy 2D image-rotation setting in Pixel and Fractal modes, while X and Z are visible only in 3D. X/Z settings persist independently in the 3D preferences. The shared Clockwise/Counterclockwise selector controls the sign of all axes. During export, each frame still generates a fresh random voxel scene, then applies progressive world-axis rotations in a fixed X → Y → Z order. The encoder samples the combined path to preserve a safe zoom across all poses.

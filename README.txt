@@ -1,11 +1,11 @@
-RPG Studio V1.8.39 – Hear Pixels WAV/FLAC audio export
+RPG Studio V1.8.44 – Consistent Sphere Voxel Brightness
 
 Changes:
-- Export Audio button beside Hear Pixels Stop.
-- Duration selection from 1 minute to the single-pass maximum, calculated from actual image dimensions and pixel scan rate.
-- Duration and cap displayed in whole minutes only. No looping.
-- WAV (uncompressed PCM16) and FLAC (lossless PCM16), both 48 kHz stereo.
-- Bundled SoundFile/libsndfile runtime includes FLAC encoding in the Windows one-file EXE.
-- Block-streamed export with progress and cancellation.
+- Reduced size-dependent sphere shading contrast so larger sphere voxels retain the same perceived palette brightness as smaller voxels.
+- Numba and Pillow sphere rasterizers now share subtle 98% rim and 110% highlight factors.
+- Added the shared 0–50% Black Pixel Distribution slider to 3D Pixel Structure.
+- The current 3D preview updates live without changing voxel positions or the base random color pattern.
+- 1-bit mode uses additive black bias; higher bit depths use the selected black share.
+- The selected distribution is preserved through color-depth changes and 3D video frame generation.
 
 Previous releases: see README.md and RPG_STUDIO_REDESIGN_NOTES.md.

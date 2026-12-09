@@ -46,6 +46,7 @@ from voxel3d import (
     DEFAULT_VOXEL_PREFERENCES,
     generate_voxel_scene,
     recolor_voxel_scene,
+    apply_black_pixel_distribution_to_voxel_scene,
     render_voxel_scene,
     maximum_zoom_for_scene,
     load_voxel_preferences,
@@ -5800,6 +5801,7 @@ def encode_voxel_rotation_video(
         "voxel_size": int(scene.get("voxel_size", 4)),
         "color_depth": int(scene.get("color_depth", 24)),
         "grayscale": bool(scene.get("grayscale", False)),
+        "black_pixel_percent": int(scene.get("black_pixel_percent", 0)),
         "rng": frame_rng,
         "low_bit_palette": scene.get("low_bit_palette"),
         "max_voxels": scene.get("render_voxel_budget"),
@@ -8112,6 +8114,7 @@ class RandomPixelGenerator:
         self.base_image = None
         self._random_unmodified_base_image = None
         self._random_black_pixel_block_size = 1
+        self._random_black_pixel_percent_applied = None
         # Cache the processed, unrotated preview source. Cursor rotation changes
         # only the affine transform, so random-width pixels/effects are not rebuilt
         # on every mouse-motion event.
@@ -8620,6 +8623,36 @@ class RandomPixelGenerator:
                  "Maximum occupancy: 50% · voxel count is capped for speed",
             style="StudioCardMuted.TLabel", justify="left",
         ).pack(anchor="w", pady=(0, 8))
+        self.voxel_black_pixel_distribution_frame = ttk.Frame(
+            self.voxel3d_controls_frame, style="StudioCardContent.TFrame"
+        )
+        voxel_black_header = ttk.Frame(
+            self.voxel_black_pixel_distribution_frame, style="StudioCardContent.TFrame"
+        )
+        voxel_black_header.pack(fill="x", pady=(2, 0))
+        ttk.Label(
+            voxel_black_header, text="Black pixel distribution",
+            style="StudioField.TLabel",
+        ).pack(side="left")
+        ttk.Label(
+            voxel_black_header, textvariable=self.black_pixel_percent_label_var,
+            style="StudioValue.TLabel",
+        ).pack(side="right")
+        self.voxel_black_pixel_percent_scale = tk.Scale(
+            self.voxel_black_pixel_distribution_frame,
+            variable=self.black_pixel_percent_var,
+            from_=0, to=50, resolution=10, tickinterval=10,
+            orient="horizontal", showvalue=False, length=275, width=13,
+            sliderlength=18, highlightthickness=0, borderwidth=0,
+            command=self._on_black_pixel_percent_change,
+        )
+        self.voxel_black_pixel_percent_scale.pack(fill="x", pady=(0, 1))
+        ttk.Label(
+            self.voxel_black_pixel_distribution_frame,
+            text="0%                                      50%",
+            style="StudioCardMuted.TLabel",
+        ).pack(fill="x")
+        self.voxel_black_pixel_distribution_frame.pack(fill="x", pady=(1, 8))
         ttk.Label(
             self.voxel3d_controls_frame, text="3D compute backend",
             style="StudioField.TLabel",
@@ -9300,7 +9333,7 @@ class RandomPixelGenerator:
         )
         self.about_menu = tk.Menu(self.root, tearoff=0)
         self._native_theme_menus.append(self.about_menu)
-        self.about_menu.add_command(label="RPG Studio V1.8.39", command=self.show_about)
+        self.about_menu.add_command(label="RPG Studio V1.8.44", command=self.show_about)
         self.about_menu_button = ttk.Menubutton(
             self.menu_bar, text="About", menu=self.about_menu
         )
@@ -9444,7 +9477,7 @@ class RandomPixelGenerator:
 
         ttk.Label(
             content,
-            text="RPG Studio V1.8.39",
+            text="RPG Studio V1.8.44",
             font=("Segoe UI", 11, "bold"),
         ).pack(anchor="center", pady=(0, 10))
 
@@ -10151,6 +10184,9 @@ class RandomPixelGenerator:
                 getattr(self, "_random_unmodified_base_image", None) if mode == "random" else None
             ),
             "random_black_pixel_block_size": int(getattr(self, "_random_black_pixel_block_size", 1)),
+            "random_black_pixel_percent_applied": getattr(
+                self, "_random_black_pixel_percent_applied", None
+            ) if mode == "random" else None,
             "image": getattr(self, "image", None),
             "current_depth": getattr(self, "current_depth", None),
             "current_color_count": getattr(self, "current_color_count", None),
@@ -10199,6 +10235,7 @@ class RandomPixelGenerator:
             self.image = None
             self._random_unmodified_base_image = None
             self._random_black_pixel_block_size = 1
+            self._random_black_pixel_percent_applied = None
             self.current_depth = None
             self.current_color_count = None
             self.current_image_type = mode
@@ -10232,6 +10269,9 @@ class RandomPixelGenerator:
             self.image = state.get("image")
             self._random_unmodified_base_image = state.get("random_unmodified_base_image")
             self._random_black_pixel_block_size = int(state.get("random_black_pixel_block_size", 1))
+            self._random_black_pixel_percent_applied = state.get(
+                "random_black_pixel_percent_applied"
+            )
             self.current_depth = state.get("current_depth")
             self.current_color_count = state.get("current_color_count")
             self.current_image_type = mode
@@ -10338,6 +10378,8 @@ class RandomPixelGenerator:
         if not busy:
             self._sync_selected_workspace_preferences()
         has_target_preview = self._restore_workspace_render_state(target_mode)
+        if has_target_preview and not busy:
+            self._sync_black_pixel_distribution_for_workspace(target_mode)
         self._update_workspace_navigation_state()
         self._update_workspace_control_states(busy=busy)
         self._update_random_video_resolution_restriction_ui(busy=busy)
@@ -11517,6 +11559,49 @@ class RandomPixelGenerator:
             self._refresh_image_preview()
         self.status_var.set("Pixel probabilities reset to 25% each for width and height.")
 
+    def _sync_black_pixel_distribution_for_workspace(self, mode):
+        """Keep a restored Random Pixel or 3D preview aligned with the shared slider."""
+        if self._workspace_operation_busy():
+            return False
+        try:
+            selected = normalize_black_pixel_percentage(self.black_pixel_percent_var.get())
+        except (AttributeError, TypeError, ValueError, tk.TclError):
+            return False
+
+        if mode == "random":
+            source_image = getattr(self, "_random_unmodified_base_image", None)
+            applied = getattr(self, "_random_black_pixel_percent_applied", None)
+            if not isinstance(source_image, Image.Image) or applied == selected:
+                return False
+            try:
+                self.base_image = apply_live_black_pixel_distribution(
+                    source_image, selected,
+                    pixel_size=getattr(self, "_random_black_pixel_block_size", 1),
+                    depth=getattr(self, "current_depth", None),
+                )
+                self._random_black_pixel_percent_applied = selected
+                self._pixelated_preview_cache = None
+                self._refresh_image_preview()
+                self._save_workspace_render_state("random")
+                return True
+            except Exception as exc:
+                self.status_var.set(f"Could not synchronize Random Pixel black distribution: {exc}")
+                return False
+
+        if mode == "3d":
+            scene = getattr(self, "_voxel3d_scene", None)
+            if not isinstance(scene, dict) or int(scene.get("black_pixel_percent", 0)) == selected:
+                return False
+            try:
+                self._voxel3d_scene = apply_black_pixel_distribution_to_voxel_scene(
+                    scene, selected
+                )
+                return bool(self._render_voxel3d_current(commit=True))
+            except Exception as exc:
+                self.status_var.set(f"Could not synchronize 3D black distribution: {exc}")
+                return False
+        return False
+
     def _on_black_pixel_percent_change(self, value=None):
         """Snap, persist and live-update the current Random Pixel preview."""
         try:
@@ -11545,6 +11630,7 @@ class RandomPixelGenerator:
                         pixel_size=getattr(self, "_random_black_pixel_block_size", 1),
                         depth=getattr(self, "current_depth", None),
                     )
+                    self._random_black_pixel_percent_applied = selected
                     self._pixelated_preview_cache = None
                     self._refresh_image_preview()
                     self.status_var.set(
@@ -11555,6 +11641,29 @@ class RandomPixelGenerator:
                 except Exception as exc:
                     self.status_var.set(f"Could not update black pixel preview: {exc}")
                     return
+
+        if (getattr(self, "_active_generator_workspace", None) == "3d"
+                and getattr(self, "current_image_type", None) == "3d"
+                and isinstance(getattr(self, "_voxel3d_scene", None), dict)
+                and not getattr(self, "is_generating", False)):
+            try:
+                self._voxel3d_scene = apply_black_pixel_distribution_to_voxel_scene(
+                    self._voxel3d_scene, selected
+                )
+                if self._render_voxel3d_current(commit=True):
+                    self.current_depth = int(self._voxel3d_scene.get("color_depth", self.depth_var.get()))
+                    self.current_color_count = int(self._voxel3d_scene.get("occupied_voxels", 0))
+                    self.status_var.set(
+                        f"3D black pixel distribution updated live: {selected}%. "
+                        "The same voxel colors and positions are preserved."
+                    )
+                    return
+                self.status_var.set("Could not refresh the 3D preview after changing black distribution.")
+                return
+            except Exception as exc:
+                self.status_var.set(f"Could not update 3D black pixel distribution: {exc}")
+                return
+
         if getattr(self, "current_image_type", None) == "random" and getattr(self, "base_image", None) is not None:
             self.status_var.set(
                 f"Black pixel distribution set to {selected}%. "
@@ -11598,6 +11707,9 @@ class RandomPixelGenerator:
                 grayscale=bool(self.grayscale_var.get()),
                 rng=create_random_generator(DEFAULT_RANDOM_GENERATOR, None),
                 low_bit_palette=low_bit_palette,
+                black_pixel_percent=normalize_black_pixel_percentage(
+                    self.black_pixel_percent_var.get()
+                ),
             )
             self._voxel3d_scene = recolored
             self._voxel3d_render_info = dict(getattr(self, "_voxel3d_render_info", {}) or {})
@@ -11683,7 +11795,14 @@ class RandomPixelGenerator:
         if active_scene:
             if size_changed:
                 self.status_var.set(f"Rebuilding voxel scene at {size}×{size}×{size}...")
-                self.generate_3d_pixels()
+                # Preserve the current color random stream when only voxel size
+                # changes. Geometry is regenerated, but the palette and indexed
+                # color sequence remain stable instead of being reshuffled.
+                color_seed = scene.get("color_seed")
+                if color_seed is None:
+                    self.generate_3d_pixels()
+                else:
+                    self.generate_3d_pixels(preserve_color_seed=color_seed)
             elif shape_changed:
                 # Voxel geometry is unchanged; replace only the visible voxel
                 # primitive and immediately reproject the existing scene.
@@ -11727,8 +11846,8 @@ class RandomPixelGenerator:
             )
         return "break"
 
-    def generate_3d_pixels(self):
-        """Start a new sparse voxel scene inside the selected invisible boundary."""
+    def generate_3d_pixels(self, preserve_color_seed=None):
+        """Start a voxel scene, optionally retaining its existing color pattern."""
         if self._workspace_operation_busy():
             return
         try:
@@ -11777,6 +11896,8 @@ class RandomPixelGenerator:
                 width, height, object_shape, voxel_shape, voxel_size, depth,
                 bool(self.grayscale_var.get()), backend, selected_generator,
                 selected_seed, low_bit_palette, view_state,
+                normalize_black_pixel_percentage(self.black_pixel_percent_var.get()),
+                preserve_color_seed,
             ),
             daemon=True,
         ).start()
@@ -11784,6 +11905,7 @@ class RandomPixelGenerator:
     def _voxel3d_worker(
         self, width, height, object_shape, voxel_shape, voxel_size, depth,
         grayscale, backend, random_generator, random_seed, low_bit_palette, view_state,
+        black_pixel_percent=0, color_seed=None,
     ):
         """Generate and project voxels off the Tk UI thread."""
         try:
@@ -11796,6 +11918,8 @@ class RandomPixelGenerator:
                 width, height, object_shape=object_shape, voxel_shape=voxel_shape,
                 voxel_size=voxel_size, color_depth=depth, grayscale=grayscale,
                 rng=rng, low_bit_palette=low_bit_palette,
+                black_pixel_percent=black_pixel_percent,
+                color_seed=color_seed,
             )
             if scene["occupied_voxels"] <= 0:
                 raise ValueError(
@@ -12388,6 +12512,11 @@ class RandomPixelGenerator:
             )
             self._random_black_pixel_block_size = (
                 int(result[12]) if image_type == "random" and len(result) > 12 else 1
+            )
+            self._random_black_pixel_percent_applied = (
+                normalize_black_pixel_percentage(self.black_pixel_percent_var.get())
+                if image_type == "random" and hasattr(self, "black_pixel_percent_var")
+                else None
             )
             selected_workspace = getattr(
                 self, "_active_generator_workspace", image_type
