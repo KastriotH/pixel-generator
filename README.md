@@ -1,52 +1,78 @@
-# RPG Studio V1.8.44
+# RPG Studio – Random Pixel Generator & Creative Procedural Graphics Application
 
-## V1.8.44 – Consistent sphere-voxel brightness across sizes (2026-12-09)
+**RPG Studio (Random Pixel Generator)** is a Python-based creative application for generating procedural artwork, exploring fractals, creating animations, experimenting with 3D pixel graphics, and transforming images into sound.
 
-The darker appearance when changing sphere voxels from size 3 to size 4 was caused by a renderer threshold, not a change in the stored palette. Small projected spheres were drawn flat, while larger spheres activated a heavy dark rim (38% brightness) and strong highlight (128%), making the same palette appear much darker. The sphere rim and highlight are now subtle (98% and 110%), preserving the rounded appearance while keeping the perceived colour brightness consistent across voxel-size changes. The Numba and Pillow rasterizers use the same shading constants.
+It brings together several creative tools in one desktop application, combining randomness, mathematical structures, pixel manipulation, visual effects, and multimedia generation.
 
-## V1.8.43 – Spatially stable 3D voxel colors across voxel sizes (2026-12-09)
+## ✨ Main Features
 
-Voxel colors are now assigned from a deterministic spatial color field rather than the order of a size-dependent random voxel list. A fixed 12-pixel world-space color cell keeps corresponding regions on the same palette entries when voxel size changes. Palette hashing uses well-mixed high bits to preserve balanced low-bit colors. Black-distribution scores remain independent per voxel so the requested percentage stays statistically accurate. New generations still receive a fresh color seed.
+### 🎨 Random Pixel Generator
+- Generate unique pixel-based images using configurable random distributions.
+- Independent pixel width and height settings.
+- Customizable probability distributions.
+- Black Pixel Distribution control, from 0% to 50%.
+- Multiple color depths: 1, 2, 4, 8, 16 and 24-bit.
+- Grayscale generation and custom color palettes.
+- Multiple themes, screen masks and retro-inspired visual effects.
+- Pixel doubling and resolution customization.
 
+### 🌀 Fractal Generator
+- Explore seven different fractal families.
+- Multiple visual themes and color configurations.
+- Adjustable fractal rendering parameters.
+- Interactive fractal exploration.
+- Generate mathematical structures with intricate visual patterns.
 
-## V1.8.43 – Spatially stable 3D voxel colors across voxel sizes (2026-12-09)
-- Colors now come from a deterministic spatial color field, not the size-dependent random order of the voxel list.
-- A fixed 12-pixel world-space color cell keeps corresponding regions on the same palette entries when voxel size changes.
-- Applies to 1/2/4/8-bit indexed palettes and 16/24-bit true-color modes, including grayscale.
-- Black-pixel distribution remains independently randomized per voxel so selected percentages stay accurate.
-- A new 3D generation or explicit color-depth/grayscale recolor still creates a fresh scene color seed.
+### 🎬 Fractal Animation Studio
+- Create animated fractal sequences.
+- Customize animation parameters and rendering settings.
+- Export animated creations as video.
 
+### 🧊 3D Pixel Generation
+- Generate three-dimensional pixel objects.
+- Independent X, Y and Z rotation controls.
+- Interactive rotation and orientation.
+- Customizable rendering and video export settings.
 
-## V1.8.41 – Sphere voxel occupancy appearance correction (2026-12-09)
-- Corrected the visible fill density of Sphere-shaped voxels at sizes 4×4×4 and larger.
-- The renderer now expands only the projected sphere footprint by √2 to cover the diagonal extent of each square grid cell, reducing the empty gaps between neighboring sphere sprites.
-- Small sphere voxels (sizes 1–3) retain their previous rasterization behavior.
-- Voxel positions, generated voxel count, random color assignments, black-pixel distribution and the invisible object boundary are unchanged.
-- CPU, Numba and OpenCL projection paths share the same footprint adjustment; maximum zoom calculations account for the larger rendered spheres to prevent clipping.
+### 🎧 Hear Pixels – Image-to-Audio Conversion
+An experimental feature that transforms grayscale pixel values into stereo audio.
 
-## V1.8.40 – Black Pixel Distribution in 3D Pixel Generation (2026-12-09)
-- Added the shared 0–50% Black Pixel Distribution slider to the 3D Pixel Structure controls.
-- Applying the slider updates the current 3D voxel preview live while preserving voxel positions and the underlying generated color pattern.
-- At 1-bit depth, the setting adds black among naturally nonblack voxels, retaining the expected approximately 50% → 75% black range. Higher depths use the selected percentage as the target black share.
-- The selected distribution is applied to newly generated voxel scenes, recoloring operations and regenerated 3D video frames.
+- 48 kHz audio output.
+- 16-bit PCM stereo.
+- Alternating pixel-to-channel mapping.
+- Eight selectable pixel scan rates, from 110 to 14,080 pixels per second.
+- Support for 8-bit, 16-bit and 24-bit grayscale images.
+- WAV and lossless FLAC audio export.
+- Configurable export duration based on image resolution and scan rate.
 
-## V1.8.39 – Hear Pixels WAV/FLAC audio export (2026-12-09)
-- Added an Export Audio button beside Hear Pixels Stop.
-- Added a duration selector from 1 minute to the whole-minute single-pass maximum, recalculated from the current generated image dimensions and selected pixel scan rate.
-- Duration values and maximum feedback are displayed in minutes only. The export never loops; it stops at the selected duration or the image's final pixel, whichever comes first.
-- Added uncompressed WAV and lossless FLAC export, both stereo, 16-bit PCM at 48 kHz.
-- FLAC encoding is provided by the bundled SoundFile/libsndfile runtime, collected into the Windows one-file executable. Third-party license notices are included.
-- Exports stream in bounded blocks, show progress, support cancellation and remove incomplete temporary files. Large WAV files use RF64 when the classic RIFF size limit would be exceeded.
+### 📦 Export Capabilities
+- PNG image export.
+- GIF animation export.
+- H.264 and H.265 video export.
+- WAV audio export.
+- FLAC lossless audio export.
 
-## V1.8.38 – Live Black Pixel Distribution Preview (2026-12-09)
-- The Black Pixel Distribution slider updates the currently displayed Random Pixel image immediately while dragging.
-- The original generated random pixel source is preserved, so changing the percentage does not regenerate or scramble the image.
-- Slider changes deterministically rebuild the black mask from the same source; returning to 0% restores the unmodified image.
-- The pristine source is retained with the Random Pixel workspace and remains consistent when panning the image.
-- Existing generation, PNG/GIF/MP4 export behavior and 1-bit additive black bias are preserved.
+### ⚡ Performance and Technology
+- Python desktop application.
+- CPU and GPU rendering options.
+- Numba acceleration.
+- OpenCL GPU acceleration.
+- NVIDIA NVENC support where available.
+- FFmpeg-based video encoding.
+- Background processing for selected operations.
 
-## V1.8.37 – Additive black bias for 1-bit mode (2026-12-09)
-- Corrected Black Pixel Distribution in 1-bit mode: the native random 50:50 black/white distribution is preserved, and the selected percentage adds further black pixels instead of replacing the base distribution.
-- Expected black shares are approximately 50%, 55%, 60%, 65%, 70% and 75% for settings 0%, 10%, 20%, 30%, 40% and 50%, respectively.
-- Applied consistently to still-image generation and random video/GIF frame generation.
-- Higher color depths retain their existing behavior, where the selected percentage is the target black share.
+## 🖥️ Platform
+
+Designed primarily for Windows desktop systems.
+
+## 🎯 Project Philosophy
+
+RPG Studio is a creative playground for people who enjoy experimenting with digital images, mathematical patterns, randomness, sound and computer-generated art.
+
+It is not intended to be a conventional image editor. Instead, it provides unusual tools and combinations of features that encourage exploration and unexpected results.
+
+**Generate. Explore. Experiment. Create.**
+
+### Links
+- GitHub: https://github.com/KastriotH/pixel-generator
+- itch.io: https://kastrioth.itch.io/creative-procedural-graphics-application
