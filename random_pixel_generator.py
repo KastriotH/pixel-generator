@@ -24,6 +24,19 @@ import numpy as np
 from numba import njit, prange
 from PIL import GifImagePlugin, Image, ImageColor, ImageDraw, ImageEnhance, ImageFilter, ImageOps, ImageTk
 from random_generators import DEFAULT_RANDOM_GENERATOR, create_random_generator
+from pixel_audio import (
+    DEFAULT_PIXEL_SCAN_RATE,
+    PIXEL_SCAN_RATE_OPTIONS,
+    PixelAudioPlayback,
+    grayscale_pixels_to_pcm16,
+    rgb_to_grayscale_values,
+)
+from pixel_audio_export import (
+    PixelAudioExportCancelled,
+    export_pixel_audio_file,
+    estimate_export_frames,
+    maximum_export_duration_minutes,
+)
 from voxel3d import (
     MAX_RENDERED_VOXELS,
     VOXEL_OBJECT_SHAPES,
@@ -462,6 +475,7 @@ GIF_DEFAULT_SECONDS = 5
 GIF_FPS_OPTIONS = (25, 50)
 GIF_DEFAULT_FPS = 25
 PROJECT_URL = "https://github.com/KastriotH/pixel-generator"
+ITCH_URL = "https://kastrioth.itch.io/creative-procedural-graphics-application"
 
 # Independent probability distributions for variable pixel dimensions. Values
 # are integer percentages for pixel lengths 1, 2, 3 and 4, respectively.
@@ -469,6 +483,8 @@ DEFAULT_PIXEL_WIDTH_PROBABILITIES = (25, 25, 25, 25)
 DEFAULT_PIXEL_HEIGHT_PROBABILITIES = (25, 25, 25, 25)
 _PIXEL_WIDTH_PROBABILITIES = DEFAULT_PIXEL_WIDTH_PROBABILITIES
 _PIXEL_HEIGHT_PROBABILITIES = DEFAULT_PIXEL_HEIGHT_PROBABILITIES
+BLACK_PIXEL_PERCENT_OPTIONS = (0, 10, 20, 30, 40, 50)
+DEFAULT_BLACK_PIXEL_PERCENT = 0
 
 # ttkbootstrap 2.2.x provides 15 curated theme families in light/dark pairs.
 # Keep the family catalog explicit so the menu always exposes exactly 30 themes.
@@ -639,6 +655,228 @@ def get_pixel_length_probabilities_path():
     """Return the per-user JSON file for independent pixel width/height probabilities."""
     return os.path.join(
         os.path.dirname(get_window_position_path()), "pixel_length_probabilities.json"
+    )
+
+
+def get_black_pixel_distribution_path():
+    """Return the per-user path for the Random Pixel black-pixel percentage."""
+    return os.path.join(
+        os.path.dirname(get_window_position_path()), "black_pixel_distribution.json"
+    )
+
+
+def normalize_black_pixel_percentage(value):
+    """Validate a supported 0–50% black-pixel setting in 10% increments."""
+    if isinstance(value, bool):
+        raise ValueError("Black pixel distribution must be between 0% and 50% in 10% steps.")
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Black pixel distribution must be numeric.") from exc
+    if not math.isfinite(numeric):
+        raise ValueError("Black pixel distribution must be finite.")
+    rounded = int(round(numeric / 10.0) * 10)
+    if rounded not in BLACK_PIXEL_PERCENT_OPTIONS or abs(numeric - rounded) > 1e-6:
+        raise ValueError("Black pixel distribution must be 0%, 10%, 20%, 30%, 40% or 50%.")
+    return rounded
+
+
+def load_black_pixel_percentage(path=None):
+    """Load the saved black-pixel percentage, defaulting safely to 0%."""
+    path = path or get_black_pixel_distribution_path()
+    try:
+        with open(path, "r", encoding="utf-8") as stream:
+            settings = json.load(stream)
+        return normalize_black_pixel_percentage(settings.get("percentage", DEFAULT_BLACK_PIXEL_PERCENT))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return DEFAULT_BLACK_PIXEL_PERCENT
+
+
+def save_black_pixel_percentage(percentage, path=None):
+    """Persist the black-pixel percentage atomically."""
+    percentage = normalize_black_pixel_percentage(percentage)
+    path = os.fspath(path or get_black_pixel_distribution_path())
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    temporary_path = path + ".tmp"
+    try:
+        with open(temporary_path, "w", encoding="utf-8") as stream:
+            json.dump({"percentage": percentage}, stream, indent=2)
+        os.replace(temporary_path, path)
+    finally:
+        try:
+            if os.path.exists(temporary_path):
+                os.remove(temporary_path)
+        except OSError:
+            pass
+
+
+def _sample_black_pixel_mask(shape, percentage, rng):
+    """Create an independent per-pixel black-selection mask for a logical grid."""
+    percentage = normalize_black_pixel_percentage(percentage)
+    height, width = (int(shape[0]), int(shape[1]))
+    if height < 1 or width < 1:
+        raise ValueError("Black-pixel mask dimensions must be positive.")
+    if percentage == 0:
+        return np.zeros((height, width), dtype=bool)
+    # uint8 random draws avoid a large float64 temporary at high resolutions.
+    return rng.integers(0, 100, size=(height, width), dtype=np.uint8) < percentage
+
+
+def _prepare_palette_for_black_distribution(palette):
+    """Reserve exactly one black entry and keep every other active palette entry nonblack."""
+    colors = np.asarray(palette, dtype=np.uint8).copy()
+    if colors.ndim != 2 or colors.shape[1] != 3 or not 2 <= len(colors) <= 256:
+        raise ValueError("Black-pixel palette must contain 2–256 RGB colors.")
+    black_entries = np.flatnonzero(np.all(colors == 0, axis=1))
+    if black_entries.size:
+        black_index = int(black_entries[0])
+    else:
+        black_index = len(colors) - 1
+        colors[black_index] = (0, 0, 0)
+    nonblack_indices = np.flatnonzero(~np.all(colors == 0, axis=1))
+    if nonblack_indices.size == 0:
+        fallback_index = 0 if black_index != 0 else 1
+        colors[fallback_index] = (255, 255, 255)
+        nonblack_indices = np.asarray([fallback_index], dtype=np.int64)
+    # Duplicate black entries would otherwise create uncontrolled black pixels.
+    replacement_color = colors[int(nonblack_indices[0])].copy()
+    for duplicate_index in black_entries:
+        if int(duplicate_index) != black_index:
+            colors[int(duplicate_index)] = replacement_color
+    nonblack_indices = np.flatnonzero(~np.all(colors == 0, axis=1))
+    nonblack_indices = nonblack_indices[nonblack_indices != black_index]
+    return colors, black_index, np.ascontiguousarray(nonblack_indices, dtype=np.int64)
+
+
+def apply_black_pixel_distribution_to_rgb_grid(rgb_grid, percentage, rng=None):
+    """Force the selected random share of an RGB pixel grid to pure black."""
+    percentage = normalize_black_pixel_percentage(percentage)
+    array = np.asarray(rgb_grid, dtype=np.uint8)
+    if array.ndim != 3 or array.shape[2] != 3:
+        raise ValueError("Black-pixel distribution requires an H×W×3 RGB grid.")
+    if percentage == 0:
+        return np.ascontiguousarray(array)
+    rng = create_random_generator() if rng is None else rng
+    result = np.ascontiguousarray(array.copy())
+    mask = _sample_black_pixel_mask(result.shape[:2], percentage, rng)
+    # Any naturally occurring black values are remapped so the chosen rate
+    # controls the actual black-pixel share rather than adding to random blacks.
+    existing_black = np.all(result == 0, axis=2) & ~mask
+    result[existing_black] = (255, 255, 255)
+    result[mask] = (0, 0, 0)
+    return result
+
+
+def apply_black_pixel_distribution_to_image(
+    image, percentage, rng=None, pixel_size=1, depth=None
+):
+    """Apply black-pixel probability to logical pixels before pixel expansion.
+
+    Indexed images reserve an existing black palette entry when available, or
+    reserve the final active palette slot if not. RGB images receive literal
+    (0, 0, 0) samples. For pixel doubling, only the top-left sample of each
+    logical block is changed so the existing nearest-neighbour expansion picks
+    up the black distribution consistently.
+    """
+    if not isinstance(image, Image.Image):
+        raise TypeError("image must be a Pillow image")
+    percentage = normalize_black_pixel_percentage(percentage)
+    if percentage == 0:
+        return image
+    pixel_size = int(pixel_size)
+    if not 1 <= pixel_size <= 32:
+        raise ValueError("Pixel size must be between 1x1 and 32x32.")
+    rng = create_random_generator() if rng is None else rng
+    width, height = image.size
+    grid_width = (width + pixel_size - 1) // pixel_size
+    grid_height = (height + pixel_size - 1) // pixel_size
+    mask = _sample_black_pixel_mask((grid_height, grid_width), percentage, rng)
+    selected_y, selected_x = np.nonzero(mask)
+    if selected_y.size == 0:
+        return image
+    source_y = selected_y * pixel_size
+    source_x = selected_x * pixel_size
+
+    if image.mode == "P":
+        if depth is None:
+            raise ValueError("Indexed black-pixel distribution requires the source color depth.")
+        active_count = 1 << int(depth)
+        if not 1 <= active_count <= 256:
+            raise ValueError("Indexed palette size is outside the supported range.")
+        full_palette = image.getpalette() or []
+        palette = np.zeros((active_count, 3), dtype=np.uint8)
+        available_values = np.asarray(full_palette[:active_count * 3], dtype=np.uint8)
+        if available_values.size:
+            palette[:available_values.size // 3] = available_values[:(available_values.size // 3) * 3].reshape(-1, 3)
+        indices = np.asarray(image, dtype=np.uint8).copy()
+        original_palette = palette.copy()
+        palette, black_index, nonblack_indices = _prepare_palette_for_black_distribution(
+            palette
+        )
+        original_black_indices = np.flatnonzero(
+            np.all(original_palette == 0, axis=1)
+        )
+        if original_black_indices.size == 0:
+            # If a nonblack color was replaced to reserve black, remap its old
+            # source pixels before setting the selected positions.
+            original_black_indices = np.asarray([black_index], dtype=np.int64)
+        # In 1-bit mode the base palette is black/white, so the original
+        # generator already contributes approximately 50% black pixels.
+        # Preserve those naturally generated black pixels and let the selected
+        # mask add further black pixels.  This produces a visible additive bias:
+        # P(black) ~= 0.5 + 0.5 * selected_probability.
+        # Higher indexed depths retain the original exact-target behavior.
+        if int(depth) != 1:
+            existing_black_mask = np.isin(indices, original_black_indices)
+            existing_black_mask[source_y, source_x] = False
+            old_black_count = int(np.count_nonzero(existing_black_mask))
+            if old_black_count:
+                replacements = rng.choice(nonblack_indices, size=old_black_count, replace=True)
+                indices[existing_black_mask] = np.asarray(replacements, dtype=np.uint8)
+        indices[source_y, source_x] = np.uint8(black_index)
+        output = Image.fromarray(indices, mode="P")
+        flat_palette = palette.reshape(-1).tolist()
+        flat_palette.extend([0] * (768 - len(flat_palette)))
+        output.putpalette(flat_palette)
+        output.info.update(image.info)
+        return output
+
+    rgb = np.asarray(image.convert("RGB"), dtype=np.uint8).copy()
+    # Existing pure-black RGB values are rare in the random source; keep the
+    # selected share visually controlled by replacing them with neutral white.
+    existing_black = np.all(rgb == 0, axis=2)
+    existing_black[source_y, source_x] = False
+    rgb[existing_black] = (255, 255, 255)
+    rgb[source_y, source_x] = (0, 0, 0)
+    return Image.fromarray(rgb, mode="RGB")
+
+
+def apply_live_black_pixel_distribution(
+    source_image, percentage, pixel_size=1, depth=None
+):
+    """Rebuild a live black-distribution preview from its untouched random source.
+
+    A stable seed derived from the original image keeps the selected black mask
+    consistent while the slider moves, so increasing/decreasing the percentage
+    updates the same generated picture instead of changing its random content.
+    """
+    if not isinstance(source_image, Image.Image):
+        raise TypeError("source_image must be a Pillow image")
+    percentage = normalize_black_pixel_percentage(percentage)
+    if percentage == 0:
+        return source_image.copy()
+    digest = hashlib.blake2b(digest_size=16, person=b"pg-black-preview")
+    digest.update(source_image.mode.encode("ascii", "strict"))
+    digest.update(int(source_image.width).to_bytes(4, "little", signed=False))
+    digest.update(int(source_image.height).to_bytes(4, "little", signed=False))
+    digest.update(source_image.tobytes())
+    if source_image.mode == "P":
+        digest.update(bytes(source_image.getpalette() or []))
+    stable_seed = int.from_bytes(digest.digest(), "little")
+    rng = create_random_generator(seed=stable_seed)
+    return apply_black_pixel_distribution_to_image(
+        source_image, percentage, rng=rng, pixel_size=pixel_size, depth=depth
     )
 
 
@@ -3903,7 +4141,10 @@ def generate_pixelated_rgb(width, height, depth, pixel_size=1, rng=None, bilinea
     )
 
 
-def generate_pixel_grid(width, height, depth, pixel_size=1, rng=None, palette=None):
+def generate_pixel_grid(
+    width, height, depth, pixel_size=1, rng=None, palette=None,
+    black_pixel_percent=DEFAULT_BLACK_PIXEL_PERCENT,
+):
     """Generate the unexpanded RGB grid for a random-pixel video frame."""
     pixel_size = int(pixel_size)
     depth = int(depth)
@@ -3914,22 +4155,51 @@ def generate_pixel_grid(width, height, depth, pixel_size=1, rng=None, palette=No
     rng = create_random_generator() if rng is None else rng
     grid_width = (int(width) + pixel_size - 1) // pixel_size
     grid_height = (int(height) + pixel_size - 1) // pixel_size
+    black_pixel_percent = normalize_black_pixel_percentage(black_pixel_percent)
     if depth <= 8:
         if palette is None:
             palette = np.asarray(make_random_palette(depth, rng=rng), dtype=np.uint8)
         palette = np.asarray(palette, dtype=np.uint8)
-        indices = rng.integers(
-            0, len(palette), size=(grid_height, grid_width), dtype=np.uint8
+        if black_pixel_percent > 0:
+            prepared_palette, black_index, nonblack_indices = (
+                _prepare_palette_for_black_distribution(palette)
+            )
+            if depth == 1:
+                # Preserve the native 1-bit black/white 50:50 distribution,
+                # then add the selected black bias on top of it.
+                choices = rng.integers(
+                    0, len(prepared_palette), size=(grid_height, grid_width),
+                    dtype=np.uint8,
+                )
+            else:
+                # For higher indexed depths, the selected percentage remains
+                # the target black share, as in the original implementation.
+                choices = rng.choice(
+                    nonblack_indices, size=(grid_height, grid_width), replace=True
+                ).astype(np.uint8)
+            rgb_grid = np.ascontiguousarray(prepared_palette[choices], dtype=np.uint8)
+        else:
+            indices = rng.integers(
+                0, len(palette), size=(grid_height, grid_width), dtype=np.uint8
+            )
+            rgb_grid = np.ascontiguousarray(palette[indices], dtype=np.uint8)
+    else:
+        rgb_grid = np.ascontiguousarray(
+            generate_rgb_pixels(grid_width, grid_height, depth, rng=rng), dtype=np.uint8
         )
-        return np.ascontiguousarray(palette[indices], dtype=np.uint8)
-    return np.ascontiguousarray(
-        generate_rgb_pixels(grid_width, grid_height, depth, rng=rng), dtype=np.uint8
+    if depth <= 8 and black_pixel_percent > 0:
+        mask = _sample_black_pixel_mask(rgb_grid.shape[:2], black_pixel_percent, rng)
+        rgb_grid[mask] = (0, 0, 0)
+        return np.ascontiguousarray(rgb_grid)
+    return apply_black_pixel_distribution_to_rgb_grid(
+        rgb_grid, black_pixel_percent, rng=rng
     )
 
 
 def generate_pixelated_frame(
     width, height, depth, pixel_size=1, rng=None, palette=None, bilinear=False,
     random_pixel_width=False, random_pixel_height=False,
+    black_pixel_percent=DEFAULT_BLACK_PIXEL_PERCENT,
 ):
     """Generate one RGB video frame at the selected color depth and scale mode."""
     pixel_size = int(pixel_size)
@@ -3941,7 +4211,8 @@ def generate_pixelated_frame(
     rng = create_random_generator() if rng is None else rng
 
     rgb_grid = generate_pixel_grid(
-        width, height, depth, pixel_size=pixel_size, rng=rng, palette=palette
+        width, height, depth, pixel_size=pixel_size, rng=rng, palette=palette,
+        black_pixel_percent=black_pixel_percent,
     )
 
     if random_pixel_width:
@@ -3956,11 +4227,16 @@ def generate_pixelated_frame(
 def _generate_pixelated_frame_with_width_mode(
     *args, random_pixel_width=False, random_pixel_height=False, **kwargs
 ):
-    """Preserve the historical adapter while forwarding both run-size modes."""
+    """Preserve the historical adapter while forwarding optional run-size modes."""
     if random_pixel_width:
         kwargs["random_pixel_width"] = True
     if random_pixel_height:
         kwargs["random_pixel_height"] = True
+    # Keep the old call contract when the new distribution is disabled. This
+    # also preserves compatibility with integrations that replace the frame
+    # generator with a legacy callable that doesn't accept this keyword.
+    if normalize_black_pixel_percentage(kwargs.get("black_pixel_percent", 0)) == 0:
+        kwargs.pop("black_pixel_percent", None)
     return generate_pixelated_frame(*args, **kwargs)
 
 
@@ -4567,8 +4843,16 @@ def generate_mandelbrot_image(
         rng=rng,
     )
 
-def generate_random_image(width, height, depth, custom_palette=None, rng=None):
-    """Generate an indexed or true-color image using the selected random source."""
+def generate_random_image(
+    width, height, depth, custom_palette=None, rng=None,
+    black_pixel_percent=DEFAULT_BLACK_PIXEL_PERCENT, pixel_size=1,
+    return_source_image=False,
+):
+    """Generate an indexed or true-color image using the selected random source.
+
+    When ``return_source_image`` is true, also return a pristine copy from before
+    black-distribution processing so the UI can update that effect live.
+    """
     depth = int(depth)
     if not 1 <= depth <= 24:
         raise ValueError("Color depth must be between 1 and 24 bits.")
@@ -4581,12 +4865,23 @@ def generate_random_image(width, height, depth, custom_palette=None, rng=None):
         indices = generate_pixelated_indices(width, height, len(palette), 1, rng=rng)
         flat_palette = [component for color in palette for component in color]
         flat_palette.extend([0] * (768 - len(flat_palette)))
-        image = Image.frombytes("P", (width, height), indices.tobytes())
-        image.putpalette(flat_palette)
+        source_image = Image.frombytes("P", (width, height), indices.tobytes())
+        source_image.putpalette(flat_palette)
+        image = apply_black_pixel_distribution_to_image(
+            source_image, black_pixel_percent, rng=rng, pixel_size=pixel_size, depth=depth
+        )
+        if return_source_image:
+            return image, len(palette), source_image
         return image, len(palette)
 
     rgb = generate_rgb_pixels(width, height, depth, rng=rng)
-    return Image.fromarray(rgb, mode="RGB"), 1 << depth
+    source_image = Image.fromarray(rgb, mode="RGB")
+    image = apply_black_pixel_distribution_to_image(
+        source_image, black_pixel_percent, rng=rng, pixel_size=pixel_size, depth=depth
+    )
+    if return_source_image:
+        return image, 1 << depth, source_image
+    return image, 1 << depth
 
 
 def pan_random_image(image, dx, dy, depth, rng=None):
@@ -6263,6 +6558,7 @@ def encode_random_h264_video(
     screen_shape="Default",
     random_pixel_width=False,
     random_pixel_height=False,
+    black_pixel_percent=DEFAULT_BLACK_PIXEL_PERCENT,
 ):
     """Create an H.264 or H.265 MP4 using PCG64DXSM for every random frame."""
     screen_shape = normalize_screen_shape(screen_shape)
@@ -6283,6 +6579,7 @@ def encode_random_h264_video(
     quality_mode = _random_video_uses_quality_mode(pixel_size, width, height)
     if not 1 <= depth <= 24:
         raise ValueError("Color depth must be between 1 and 24 bits.")
+    black_pixel_percent = normalize_black_pixel_percentage(black_pixel_percent)
     validate_video_dimensions(width, height, video_codec)
     if not 0 <= float(rotation_degrees) <= VIDEO_MAX_ROTATION_DEGREES:
         raise ValueError("Rotation angle must be between 0 and 720 degrees.")
@@ -6309,6 +6606,7 @@ def encode_random_h264_video(
     gpu_pixel_expansion = (
         not bool(bilinear) and (
             pixel_size > 1 or bool(random_pixel_width) or bool(random_pixel_height)
+            or black_pixel_percent > 0
         )
     )
     gpu_grayscale = bool(GRAYSCALE_MODE_ENABLED)
@@ -6388,6 +6686,7 @@ def encode_random_h264_video(
                         grid = generate_pixel_grid(
                             width, height, depth, pixel_size=pixel_size,
                             rng=rng, palette=palette,
+                            black_pixel_percent=black_pixel_percent,
                         )
                         grids.append(grid)
                         if random_pixel_width:
@@ -6415,6 +6714,7 @@ def encode_random_h264_video(
                             rng=rng, palette=palette, bilinear=bilinear,
                             random_pixel_width=random_pixel_width,
                             random_pixel_height=random_pixel_height,
+                            black_pixel_percent=black_pixel_percent,
                         )
                         for _ in range(batch_count)
                     ], axis=0)
@@ -6444,7 +6744,7 @@ def encode_random_h264_video(
                             ), dtype=np.uint8)
                             for offset, frame in enumerate(frames)
                         ], axis=0)
-                elif hasattr(renderer, "render_random_video_batch"):
+                elif black_pixel_percent == 0 and hasattr(renderer, "render_random_video_batch"):
                     # Backward-compatible path for older/fake OpenCL renderer
                     # objects that provide generation but not batch rotation.
                     legacy_seed = int(rng.integers(0, 2**32, dtype=np.uint32))
@@ -6486,6 +6786,7 @@ def encode_random_h264_video(
                             rng=rng, palette=palette, bilinear=bilinear,
                             random_pixel_width=random_pixel_width,
                             random_pixel_height=random_pixel_height,
+                            black_pixel_percent=black_pixel_percent,
                         )
                         for _ in range(batch_count)
                     ], axis=0)
@@ -6524,6 +6825,7 @@ def encode_random_h264_video(
                             rng=rng, palette=palette, bilinear=bilinear,
                             random_pixel_width=random_pixel_width,
                             random_pixel_height=random_pixel_height,
+                            black_pixel_percent=black_pixel_percent,
                         )
                         for _ in range(batch_count)
                     ], axis=0)
@@ -6580,6 +6882,7 @@ def encode_random_h264_video(
                         rng=rng, palette=palette, bilinear=bilinear,
                         random_pixel_width=random_pixel_width,
                         random_pixel_height=random_pixel_height,
+                        black_pixel_percent=black_pixel_percent,
                     )
                     if screen_effect != "None" or GRAYSCALE_MODE_ENABLED:
                         frame = apply_screen_effect_to_rgb_array(frame, screen_effect)
@@ -7329,6 +7632,7 @@ def encode_random_gif(
     screen_shape="Default",
     random_pixel_width=False,
     random_pixel_height=False,
+    black_pixel_percent=DEFAULT_BLACK_PIXEL_PERCENT,
 ):
     """Export a GIF whose frame stream comes from PCG64DXSM."""
     screen_shape = normalize_screen_shape(screen_shape)
@@ -7339,6 +7643,7 @@ def encode_random_gif(
     fps = normalize_gif_fps(fps)
     if not 1 <= depth <= 24:
         raise ValueError("Color depth must be between 1 and 24 bits.")
+    black_pixel_percent = normalize_black_pixel_percentage(black_pixel_percent)
     if not 1 <= pixel_size <= 32:
         raise ValueError("Pixel size must be between 1x1 and 32x32.")
     if not GIF_MIN_SECONDS <= duration_seconds <= GIF_MAX_SECONDS:
@@ -7369,6 +7674,8 @@ def encode_random_gif(
         np.asarray(custom_palette if custom_palette is not None else make_random_palette(depth, rng=rng), dtype=np.uint8)
         if depth <= 8 else None
     )
+    if depth <= 8 and black_pixel_percent > 0:
+        palette, _black_index, _nonblack_indices = _prepare_palette_for_black_distribution(palette)
     # Keep memory predictable even at the 30-second / 1,500-frame maximum by
     # sampling small thumbnails for a shared palette, then regenerating frames
     # from their per-frame seeds for final encoding.
@@ -7392,6 +7699,7 @@ def encode_random_gif(
                     palette=palette, bilinear=bilinear,
                     random_pixel_width=random_pixel_width,
                     random_pixel_height=random_pixel_height,
+                    black_pixel_percent=black_pixel_percent,
                 )
                 for seed in batch_seeds
             ], axis=0)
@@ -7418,6 +7726,7 @@ def encode_random_gif(
                 palette=palette, bilinear=bilinear,
                 random_pixel_width=random_pixel_width,
                 random_pixel_height=random_pixel_height,
+                black_pixel_percent=black_pixel_percent,
             )
             frame_image = Image.fromarray(np.ascontiguousarray(frame), mode="RGB")
             frame_image = apply_screen_shape(
@@ -7453,6 +7762,7 @@ def encode_random_gif(
                         palette=palette, bilinear=bilinear,
                         random_pixel_width=random_pixel_width,
                         random_pixel_height=random_pixel_height,
+                        black_pixel_percent=black_pixel_percent,
                     )
                     for seed in batch_seeds
                 ], axis=0)
@@ -7480,6 +7790,7 @@ def encode_random_gif(
                     palette=palette, bilinear=bilinear,
                     random_pixel_width=random_pixel_width,
                     random_pixel_height=random_pixel_height,
+                    black_pixel_percent=black_pixel_percent,
                 )
                 frame_image = Image.fromarray(np.ascontiguousarray(frame), mode="RGB")
                 frame_image = apply_screen_shape(
@@ -7799,6 +8110,8 @@ class RandomPixelGenerator:
         self.preview_canvas_bg = "#111923"
         self.image = None
         self.base_image = None
+        self._random_unmodified_base_image = None
+        self._random_black_pixel_block_size = 1
         # Cache the processed, unrotated preview source. Cursor rotation changes
         # only the affine transform, so random-width pixels/effects are not rebuilt
         # on every mouse-motion event.
@@ -7829,6 +8142,20 @@ class RandomPixelGenerator:
         self.is_generating = False
         self.is_exporting_video = False
         self.is_exporting_gif = False
+        self.is_exporting_audio = False
+        self.pixel_audio_scan_rate_var = tk.StringVar(
+            value=f"{DEFAULT_PIXEL_SCAN_RATE} Hz"
+        )
+        self._pixel_audio_playback = None
+        self._pixel_audio_poll_after_id = None
+        self._pixel_audio_export_queue = queue.Queue()
+        self._pixel_audio_export_thread = None
+        self._pixel_audio_export_cancel_event = None
+        self._pixel_audio_export_progress = None
+        self._pixel_audio_export_poll_after_id = None
+        self._pixel_audio_export_progress_window = None
+        self._pixel_audio_export_duration_minutes = None
+        self._pixel_audio_export_format = "WAV"
 
         self.width_var = tk.StringVar(value=str(DEFAULT_IMAGE_RESOLUTION[0]))
         self.height_var = tk.StringVar(value=str(DEFAULT_IMAGE_RESOLUTION[1]))
@@ -7880,6 +8207,10 @@ class RandomPixelGenerator:
         )
         self.random_pixel_width_var = tk.BooleanVar(value=False)
         self.random_pixel_height_var = tk.BooleanVar(value=False)
+        self.black_pixel_percent_var = tk.IntVar(value=load_black_pixel_percentage())
+        self.black_pixel_percent_label_var = tk.StringVar(
+            value=f"{self.black_pixel_percent_var.get()}%"
+        )
         (self.pixel_width_probabilities, self.pixel_height_probabilities) = (
             load_pixel_length_probabilities()
         )
@@ -8152,6 +8483,36 @@ class RandomPixelGenerator:
             command=self.show_pixel_probability_settings, style="StudioUtility.TButton",
         )
         self.pixel_probability_button.pack(fill="x", pady=(7, 0))
+        self.black_pixel_distribution_frame = ttk.Frame(
+            self.random_pixel_dimensions_frame, style="StudioCardContent.TFrame"
+        )
+        black_pixel_header = ttk.Frame(
+            self.black_pixel_distribution_frame, style="StudioCardContent.TFrame"
+        )
+        black_pixel_header.pack(fill="x", pady=(10, 0))
+        ttk.Label(
+            black_pixel_header, text="Black pixel distribution",
+            style="StudioField.TLabel",
+        ).pack(side="left")
+        ttk.Label(
+            black_pixel_header, textvariable=self.black_pixel_percent_label_var,
+            style="StudioValue.TLabel",
+        ).pack(side="right")
+        self.black_pixel_percent_scale = tk.Scale(
+            self.black_pixel_distribution_frame,
+            variable=self.black_pixel_percent_var,
+            from_=0, to=50, resolution=10, tickinterval=10,
+            orient="horizontal", showvalue=False, length=275, width=13,
+            sliderlength=18, highlightthickness=0, borderwidth=0,
+            command=self._on_black_pixel_percent_change,
+        )
+        self.black_pixel_percent_scale.pack(fill="x", pady=(0, 1))
+        ttk.Label(
+            self.black_pixel_distribution_frame,
+            text="0%                                      50%",
+            style="StudioCardMuted.TLabel",
+        ).pack(fill="x")
+        self.black_pixel_distribution_frame.pack(fill="x", pady=(1, 0))
 
         appearance_card = ttk.LabelFrame(
             self.inspector, text="Appearance", padding=(10, 9), style="StudioCard.TLabelframe"
@@ -8188,11 +8549,9 @@ class RandomPixelGenerator:
             values=SCREEN_EFFECT_OPTIONS, width=18, state="readonly",
         )
         self.effect_combo.pack(side="left", fill="x", expand=True)
-        self.apply_effect_button = ttk.Button(
-            effect_row, text="Apply", command=self._on_screen_effect_apply,
-            style="StudioUtility.TButton",
-        )
-        self.apply_effect_button.pack(side="left", padx=(6, 0))
+        # Screen effects are applied as soon as the user selects an item;
+        # there is no separate Apply action to remember.
+        self.effect_combo.bind("<<ComboboxSelected>>", self._on_screen_effect_apply)
         ttk.Label(appearance_card, text="Screen shape", style="StudioField.TLabel").pack(anchor="w")
         self.screen_shape_combo = ttk.Combobox(
             appearance_card, textvariable=self.screen_shape_var,
@@ -8365,6 +8724,50 @@ class RandomPixelGenerator:
             style="StudioUtility.TButton",
         )
         self.gif_button.pack(side="left")
+
+        # Hear Pixels is available for generated 8-, 16- or 24-bit grayscale
+        # Random Pixel images. The scan-rate selector controls pixels per second;
+        # consecutive row-major pixels are paired into simultaneous L/R samples.
+        # The audio device always receives 48 kHz, signed 16-bit stereo PCM.
+        self.hear_pixels_frame = ttk.Frame(primary_actions_frame)
+        ttk.Label(self.hear_pixels_frame, text="Pixel rate:").pack(
+            side="left", padx=(0, 5)
+        )
+        self.hear_pixels_rate_combo = ttk.Combobox(
+            self.hear_pixels_frame,
+            textvariable=self.pixel_audio_scan_rate_var,
+            values=[f"{rate} Hz" for rate in PIXEL_SCAN_RATE_OPTIONS],
+            width=10,
+            state="readonly",
+        )
+        self.hear_pixels_rate_combo.pack(side="left", padx=(0, 6))
+        self.hear_pixels_button = ttk.Button(
+            self.hear_pixels_frame,
+            text="Hear Pixels",
+            command=self._on_hear_pixels_start,
+            style="StudioPrimary.TButton",
+            takefocus=True,
+        )
+        self.hear_pixels_button.pack(side="left", padx=(0, 5))
+        self.hear_pixels_stop_button = ttk.Button(
+            self.hear_pixels_frame,
+            text="Stop",
+            command=self._on_hear_pixels_stop,
+            state="disabled",
+            style="StudioDanger.TButton",
+            takefocus=True,
+        )
+        self.hear_pixels_stop_button.pack(side="left", padx=(0, 5))
+        self.hear_pixels_export_button = ttk.Button(
+            self.hear_pixels_frame,
+            text="Export Audio",
+            command=self._open_hear_pixels_export_dialog,
+            style="StudioUtility.TButton",
+            state="disabled",
+            takefocus=True,
+        )
+        self.hear_pixels_export_button.pack(side="left")
+        self.hear_pixels_frame.pack_forget()
         self.cancel_video_button.pack_forget()
         self.voxel3d_button.pack_forget()
 
@@ -8414,37 +8817,21 @@ class RandomPixelGenerator:
         )
         self.video_codec_combo.pack(anchor="w")
 
-        # In 3D Pixel Generation, keep the rotation direction and reset action
-        # beside the codec selector so the complete 3D export setup is together.
-        # The legacy direction control below remains available in 2D workspaces.
-        self.rotation_3d_direction_frame = ttk.Frame(renderer_codec_frame)
-        self.rotation_3d_direction_frame.pack(side="left", padx=(0, 18), anchor="nw")
-        self.rotation_3d_direction_label = ttk.Label(
-            self.rotation_3d_direction_frame, text="Rotation direction (all axes):"
+        # In 3D Pixel Generation, keep the all-axis reset action immediately
+        # to the right of Video codec. Rotation direction is intentionally not
+        # exposed in this workspace's submenu.
+        self.rotation_3d_reset_frame = ttk.Frame(renderer_codec_frame)
+        self.rotation_3d_reset_frame.pack(
+            side="left", padx=(0, 18), pady=(20, 0), anchor="nw"
         )
-        self.rotation_3d_direction_label.pack(anchor="w")
-        rotation_3d_direction_controls = ttk.Frame(self.rotation_3d_direction_frame)
-        rotation_3d_direction_controls.pack(anchor="w")
-        # Make the combobox a direct child of its row frame. Using pack(in_=...)
-        # with a different widget master can cause Tk to hide/reject the control
-        # on some Tk builds, which made the direction menu disappear.
-        self.rotation_3d_direction_combo = ttk.Combobox(
-            rotation_3d_direction_controls,
-            textvariable=self.rotation_direction_var,
-            values=["Clockwise", "Counterclockwise"],
-            width=17,
-            state="readonly",
-            style="RotationDirection.TCombobox",
-        )
-        self.rotation_3d_direction_combo.pack(side="left")
         self.rotation_3d_reset_button = ttk.Button(
-            rotation_3d_direction_controls,
-            text="Reset 0°",
+            self.rotation_3d_reset_frame,
+            text="Reset Sliders",
             command=self._reset_3d_rotation_axes,
-            width=10,
+            width=13,
         )
-        self.rotation_3d_reset_button.pack(side="left", padx=(6, 0), anchor="center")
-        self.rotation_3d_direction_frame.pack_forget()
+        self.rotation_3d_reset_button.pack(anchor="w")
+        self.rotation_3d_reset_frame.pack_forget()
 
         # Renderer and codec are placed first in this panel so they are easy
         # to find together with animation/export settings.
@@ -8625,8 +9012,9 @@ class RandomPixelGenerator:
         )
         self.rotation_z_frame.grid(row=0, column=2, padx=(0, 12), sticky="nw")
 
-        # Legacy direction selector for Pixel and Fractal workspaces. The 3D
-        # workspace uses the matching selector beside Video codec above.
+        # The legacy 2D direction selector is retained as a hidden widget for
+        # compatibility with saved settings, but is not shown in Pixel or
+        # Fractal workspaces. Rotation direction is only exposed in 3D mode.
         direction_frame = ttk.Frame(rotation_controls_frame)
         self.rotation_direction_frame = direction_frame
         direction_frame.grid(row=0, column=3, sticky="nw")
@@ -8643,11 +9031,20 @@ class RandomPixelGenerator:
             style="RotationDirection.TCombobox",
         )
         self.rotation_direction_combo.grid(row=1, column=0, sticky="w")
+        direction_frame.grid_remove()
+
+        # In Pixel and Fractal workspaces, place this reset immediately to
+        # the right of the Image rotation slider. 3D has its own reset button
+        # beside Video codec, shown only while the 3D workspace is active.
         self.rotation_reset_button = ttk.Button(
-            direction_frame, text="Reset 0°", command=self._reset_3d_rotation_axes,
-            width=10,
+            rotation_controls_frame,
+            text="Reset Sliders",
+            command=self._reset_3d_rotation_axes,
+            width=13,
         )
-        self.rotation_reset_button.grid(row=2, column=0, pady=(6, 0), sticky="w")
+        self.rotation_reset_button.grid(
+            row=0, column=1, padx=(8, 0), pady=(0, 0), sticky="nw"
+        )
         self._sync_rotation_direction_control_height()
 
         self.progress = ttk.Progressbar(
@@ -8777,6 +9174,57 @@ class RandomPixelGenerator:
                 map_style("StudioPrimary.TButton", background=[("pressed", "#105F78"), ("active", "#2094B3")])
                 map_style("StudioSecondary.TButton", background=[("pressed", "#1D2B3B"), ("active", "#304B62")])
                 map_style("StudioNav.TButton", background=[("pressed", colors.inputbg), ("active", colors.inputbg)])
+
+            # Give every ttk button a tactile, raised bevel.  The Clam-based
+            # ttk elements used by ttkbootstrap expose lightcolor/darkcolor
+            # and bordercolor, which paint the upper-left highlight and the
+            # lower-right shadow.  Pressing a button reverses the relief so it
+            # visibly sinks instead of only changing its fill color.
+            def blend_hex(base, target, amount, fallback):
+                try:
+                    value = str(base).lstrip("#")
+                    other = str(target).lstrip("#")
+                    if len(value) != 6 or len(other) != 6:
+                        return fallback
+                    rgb = [int(value[i:i + 2], 16) for i in (0, 2, 4)]
+                    dst = [int(other[i:i + 2], 16) for i in (0, 2, 4)]
+                    mixed = [round(a * (1.0 - amount) + b * amount) for a, b in zip(rgb, dst)]
+                    return "#{:02X}{:02X}{:02X}".format(*mixed)
+                except (TypeError, ValueError):
+                    return fallback
+
+            def add_raised_depth(style_name, background, border=None, width=2):
+                border_color = border or blend_hex(background, "#FFFFFF", 0.14, "#66717C")
+                highlight = blend_hex(background, "#FFFFFF", 0.48, "#AAB4BE")
+                shadow = blend_hex(background, "#000000", 0.48, "#252B32")
+                configure(
+                    style_name,
+                    relief="raised",
+                    borderwidth=width,
+                    bordercolor=border_color,
+                    lightcolor=highlight,
+                    darkcolor=shadow,
+                    focusthickness=1,
+                )
+                if callable(map_style):
+                    map_style(
+                        style_name,
+                        relief=[("pressed", "sunken"), ("disabled", "flat")],
+                        bordercolor=[("pressed", shadow), ("active", highlight)],
+                        lightcolor=[("pressed", shadow), ("active", blend_hex(background, "#FFFFFF", 0.60, highlight))],
+                        darkcolor=[("pressed", highlight), ("active", shadow)],
+                    )
+
+            # Also style the base class so utility buttons created without an
+            # explicit Studio style receive the same dimensional treatment.
+            add_raised_depth("TButton", colors.inputbg, getattr(colors, "border", None), width=2)
+            add_raised_depth("StudioPrimary.TButton", "#147C99", "#0B5267", width=3)
+            add_raised_depth("StudioSecondary.TButton", "#26384A", "#152434", width=3)
+            add_raised_depth("StudioUtility.TButton", colors.inputbg, getattr(colors, "border", None), width=2)
+            add_raised_depth("StudioDanger.TButton", "#713C49", "#48232D", width=3)
+            add_raised_depth("StudioNav.TButton", colors.bg, getattr(colors, "border", None), width=2)
+            add_raised_depth("StudioNavActive.TButton", "#173746", "#24556B", width=3)
+            add_raised_depth("StudioDrawer.TButton", colors.inputbg, getattr(colors, "border", None), width=2)
         except Exception:
             # A custom or older ttkbootstrap theme must never block startup.
             pass
@@ -8852,7 +9300,7 @@ class RandomPixelGenerator:
         )
         self.about_menu = tk.Menu(self.root, tearoff=0)
         self._native_theme_menus.append(self.about_menu)
-        self.about_menu.add_command(label="RPG Studio V1.8.25", command=self.show_about)
+        self.about_menu.add_command(label="RPG Studio V1.8.39", command=self.show_about)
         self.about_menu_button = ttk.Menubutton(
             self.menu_bar, text="About", menu=self.about_menu
         )
@@ -8996,11 +9444,11 @@ class RandomPixelGenerator:
 
         ttk.Label(
             content,
-            text="RPG Studio V1.8.25",
+            text="RPG Studio V1.8.39",
             font=("Segoe UI", 11, "bold"),
         ).pack(anchor="center", pady=(0, 10))
 
-        ttk.Label(content, text="Project website:").pack(anchor="w")
+        ttk.Label(content, text="GitHub repository:").pack(anchor="w")
         project_link = tk.Label(
             content,
             text=PROJECT_URL,
@@ -9012,11 +9460,29 @@ class RandomPixelGenerator:
             font=("Segoe UI", 9, "underline"),
             takefocus=True,
         )
-        project_link.pack(anchor="w", pady=(2, 14))
+        project_link.pack(anchor="w", pady=(2, 10))
         self.project_link = project_link
         project_link.bind("<Button-1>", lambda _event: self.open_project_page())
         project_link.bind("<Return>", lambda _event: self.open_project_page())
         project_link.bind("<space>", lambda _event: self.open_project_page())
+
+        ttk.Label(content, text="itch.io page:").pack(anchor="w")
+        itch_link = tk.Label(
+            content,
+            text=ITCH_URL,
+            fg=colors.primary,
+            bg=colors.bg,
+            activeforeground=colors.info,
+            activebackground=colors.bg,
+            cursor="hand2",
+            font=("Segoe UI", 9, "underline"),
+            takefocus=True,
+        )
+        itch_link.pack(anchor="w", pady=(2, 14))
+        self.itch_link = itch_link
+        itch_link.bind("<Button-1>", lambda _event: self.open_itch_page())
+        itch_link.bind("<Return>", lambda _event: self.open_itch_page())
+        itch_link.bind("<space>", lambda _event: self.open_itch_page())
 
         ttk.Button(content, text="OK", command=dialog.destroy).pack(anchor="e")
 
@@ -9040,6 +9506,25 @@ class RandomPixelGenerator:
             messagebox.showerror(
                 "Unable to open link",
                 f"Could not open the GitHub project page.\n\n{exc}",
+            )
+            return False
+        if not opened:
+            messagebox.showwarning(
+                "Unable to open link",
+                "Your default web browser could not be opened.",
+            )
+            return False
+        return True
+
+    @staticmethod
+    def open_itch_page():
+        """Open the RPG Studio itch.io download page in the default browser."""
+        try:
+            opened = webbrowser.open_new_tab(ITCH_URL)
+        except Exception as exc:
+            messagebox.showerror(
+                "Unable to open link",
+                f"Could not open the itch.io page.\n\n{exc}",
             )
             return False
         if not opened:
@@ -9078,7 +9563,7 @@ class RandomPixelGenerator:
     def _on_resolution_change(self, _event=None):
         """Apply a resolution preset, resize the window, and regenerate the image."""
         if (self.is_generating or self.is_exporting_video or self.is_exporting_gif
-                or self.is_batch_generating or self.is_exporting_animation):
+                or self.is_batch_generating or self.is_exporting_animation or getattr(self, "is_exporting_audio", False)):
             return
         try:
             width, height = normalize_image_resolution(self.resolution_var.get())
@@ -9170,7 +9655,7 @@ class RandomPixelGenerator:
     def undo_fractal_navigation(self):
         if (self.current_image_type != "fractal" or self.is_generating
                 or self.is_exporting_video or self.is_exporting_gif
-                or self.is_batch_generating or self.is_exporting_animation):
+                or self.is_batch_generating or self.is_exporting_animation or getattr(self, "is_exporting_audio", False)):
             return
         if self.fractal_history_index > 0:
             self.fractal_history_index -= 1
@@ -9185,7 +9670,7 @@ class RandomPixelGenerator:
     def redo_fractal_navigation(self):
         if (self.current_image_type != "fractal" or self.is_generating
                 or self.is_exporting_video or self.is_exporting_gif
-                or self.is_batch_generating or self.is_exporting_animation):
+                or self.is_batch_generating or self.is_exporting_animation or getattr(self, "is_exporting_audio", False)):
             return
         if self.fractal_history_index < len(self.fractal_history) - 1:
             self.fractal_history_index += 1
@@ -9207,6 +9692,7 @@ class RandomPixelGenerator:
             or self.is_exporting_gif
             or self.is_batch_generating
             or self.is_exporting_animation
+            or getattr(self, "is_exporting_audio", False)
         ):
             return
         self._commit_fractal_view(reset_fractal_view_state(self.current_fractal_view_state))
@@ -9260,6 +9746,7 @@ class RandomPixelGenerator:
             or self.is_exporting_gif
             or self.is_batch_generating
             or self.is_exporting_animation
+            or getattr(self, "is_exporting_audio", False)
         ):
             return
         if self._preview_coordinates(event.x, event.y) is None:
@@ -9345,9 +9832,24 @@ class RandomPixelGenerator:
                 self.show_preview()
                 return
             try:
-                self.base_image = pan_random_image(
-                    self.base_image, source_dx, source_dy, self.current_depth
-                )
+                raw_source = getattr(self, "_random_unmodified_base_image", None)
+                if isinstance(raw_source, Image.Image):
+                    raw_source = pan_random_image(
+                        raw_source, source_dx, source_dy, self.current_depth
+                    )
+                    self._random_unmodified_base_image = raw_source
+                    self.base_image = apply_live_black_pixel_distribution(
+                        raw_source,
+                        self.black_pixel_percent_var.get() if hasattr(self, "black_pixel_percent_var") else 0,
+                        pixel_size=getattr(self, "_random_black_pixel_block_size", 1),
+                        depth=self.current_depth,
+                    )
+                else:
+                    self.base_image = pan_random_image(
+                        self.base_image, source_dx, source_dy, self.current_depth
+                    )
+                    self._random_unmodified_base_image = self.base_image.copy()
+                self._pixelated_preview_cache = None
                 self._refresh_image_preview()
                 self.status_var.set(
                     "Random image moved; newly exposed areas were filled with fresh random pixels."
@@ -9377,6 +9879,7 @@ class RandomPixelGenerator:
             or getattr(self, "is_exporting_gif", False)
             or getattr(self, "is_batch_generating", False)
             or getattr(self, "is_exporting_animation", False)
+            or getattr(self, "is_exporting_audio", False)
         ):
             return "break"
         ratios = self._preview_coordinates(event.x, event.y)
@@ -9474,6 +9977,7 @@ class RandomPixelGenerator:
             or self.is_exporting_gif
             or self.is_batch_generating
             or self.is_exporting_animation
+            or getattr(self, "is_exporting_audio", False)
         ):
             return "break"
         ratios = self._preview_coordinates(x, y)
@@ -9508,6 +10012,7 @@ class RandomPixelGenerator:
             or getattr(self, "is_exporting_gif", False)
             or getattr(self, "is_batch_generating", False)
             or getattr(self, "is_exporting_animation", False)
+            or getattr(self, "is_exporting_audio", False)
         ):
             return "break"
 
@@ -9601,7 +10106,7 @@ class RandomPixelGenerator:
         """Return whether a render or export currently owns shared render state."""
         return any(bool(getattr(self, name, False)) for name in (
             "is_generating", "is_exporting_video", "is_exporting_gif",
-            "is_batch_generating", "is_exporting_animation",
+            "is_batch_generating", "is_exporting_animation", "is_exporting_audio",
         ))
 
     def _sync_selected_workspace_preferences(self):
@@ -9642,6 +10147,10 @@ class RandomPixelGenerator:
 
         states[mode] = {
             "base_image": getattr(self, "base_image", None),
+            "random_unmodified_base_image": (
+                getattr(self, "_random_unmodified_base_image", None) if mode == "random" else None
+            ),
+            "random_black_pixel_block_size": int(getattr(self, "_random_black_pixel_block_size", 1)),
             "image": getattr(self, "image", None),
             "current_depth": getattr(self, "current_depth", None),
             "current_color_count": getattr(self, "current_color_count", None),
@@ -9688,6 +10197,8 @@ class RandomPixelGenerator:
         if state is None:
             self.base_image = None
             self.image = None
+            self._random_unmodified_base_image = None
+            self._random_black_pixel_block_size = 1
             self.current_depth = None
             self.current_color_count = None
             self.current_image_type = mode
@@ -9719,6 +10230,8 @@ class RandomPixelGenerator:
         else:
             self.base_image = state.get("base_image")
             self.image = state.get("image")
+            self._random_unmodified_base_image = state.get("random_unmodified_base_image")
+            self._random_black_pixel_block_size = int(state.get("random_black_pixel_block_size", 1))
             self.current_depth = state.get("current_depth")
             self.current_color_count = state.get("current_color_count")
             self.current_image_type = mode
@@ -9784,6 +10297,8 @@ class RandomPixelGenerator:
         target_mode = image_type if image_type in ("random", "fractal", "3d") else "random"
         busy = self._workspace_operation_busy()
         previous_mode = getattr(self, "_active_generator_workspace", "random")
+        if target_mode != "random":
+            self._stop_hear_pixels(update_status=False)
         self._save_workspace_render_state(previous_mode)
         self._remember_color_depth_selection()
         self._remember_workspace_visual_preferences()
@@ -9826,6 +10341,7 @@ class RandomPixelGenerator:
         self._update_workspace_navigation_state()
         self._update_workspace_control_states(busy=busy)
         self._update_random_video_resolution_restriction_ui(busy=busy)
+        self._update_hear_pixels_controls(busy=busy)
         titles = {
             "random": ("Pixel Generator", "Generate Pixels", "LIVE CANVAS — RANDOM PIXEL", "Last Pixel render restored"),
             "fractal": ("Fractal Generator", "Generate Fractal", "LIVE CANVAS — FRACTAL", "Last Fractal render restored"),
@@ -10071,29 +10587,28 @@ class RandomPixelGenerator:
                 axis_frame.grid(row=0, column=column, padx=(0, 12), sticky="nw")
             elif axis_frame.winfo_manager():
                 axis_frame.grid_remove()
+        # Rotation direction is not exposed in any generator workspace.
+        # Keep the legacy widget hidden for compatibility with older settings.
         direction_frame = getattr(self, "rotation_direction_frame", None)
         if direction_frame is not None:
-            if mode == "3d":
-                if direction_frame.winfo_manager():
-                    direction_frame.grid_remove()
-            else:
-                direction_frame.grid_configure(
-                    row=0, column=1, columnspan=1, padx=(14, 0), pady=(0, 0), sticky="nw"
+            direction_frame.grid_remove()
+        image_rotation_reset = getattr(self, "rotation_reset_button", None)
+        if image_rotation_reset is not None:
+            if mode in ("random", "fractal"):
+                image_rotation_reset.grid(
+                    row=0, column=1, padx=(8, 0), pady=(0, 0), sticky="nw"
                 )
-                direction_frame.grid()
-        direction_3d_frame = getattr(self, "rotation_3d_direction_frame", None)
-        if direction_3d_frame is not None:
+            else:
+                image_rotation_reset.grid_remove()
+        direction_3d_reset_frame = getattr(self, "rotation_3d_reset_frame", None)
+        if direction_3d_reset_frame is not None:
             if mode == "3d":
-                if not direction_3d_frame.winfo_manager():
-                    direction_3d_frame.pack(side="left", padx=(0, 18), anchor="nw")
-            elif direction_3d_frame.winfo_manager():
-                direction_3d_frame.pack_forget()
-        legacy_direction_label = getattr(self, "rotation_direction_label", None)
-        if legacy_direction_label is not None:
-            legacy_direction_label.configure(text="Rotation direction:")
-        direction_3d_label = getattr(self, "rotation_3d_direction_label", None)
-        if direction_3d_label is not None:
-            direction_3d_label.configure(text="Rotation direction (all axes):")
+                if not direction_3d_reset_frame.winfo_manager():
+                    direction_3d_reset_frame.pack(
+                        side="left", padx=(0, 18), pady=(20, 0), anchor="nw"
+                    )
+            elif direction_3d_reset_frame.winfo_manager():
+                direction_3d_reset_frame.pack_forget()
 
         heading = getattr(self, "workspace_heading_label", None)
         headings = {
@@ -10131,6 +10646,18 @@ class RandomPixelGenerator:
             control = getattr(self, name, None)
             if control is not None:
                 control.configure(state="disabled" if busy or mode != "3d" else "readonly")
+
+        # X/Z scales are initially disabled while the Pixel workspace is
+        # active. Re-enable them when the user switches into 3D; this method
+        # runs on every workspace change, unlike the general action-button
+        # refresh which may have last run in a different workspace.
+        for name in ("rotation_x_scale", "rotation_z_scale"):
+            control = getattr(self, name, None)
+            if control is not None:
+                control.configure(
+                    state="normal" if mode == "3d" and not busy else "disabled"
+                )
+
         for name in ("pixel_workspace_button", "fractal_workspace_button", "voxel3d_workspace_button"):
             control = getattr(self, name, None)
             if control is not None:
@@ -10251,6 +10778,7 @@ class RandomPixelGenerator:
         except (TypeError, ValueError):
             GRAYSCALE_COLOR_DEPTH = 1
         self._remember_color_depth_selection()
+        self._update_hear_pixels_controls()
         if self._workspace_operation_busy():
             return
 
@@ -10292,8 +10820,8 @@ class RandomPixelGenerator:
         # with the slider; fractal exports are deliberately unaffected.
         self._update_random_video_resolution_restriction_ui()
 
-    def _on_screen_effect_apply(self):
-        """Apply the chosen effect to the active workspace preview and exports."""
+    def _on_screen_effect_apply(self, _event=None):
+        """Apply a newly selected screen effect to the active preview and exports."""
         if getattr(self, "_active_generator_workspace", "random") == "3d":
             selected = str(self.voxel_screen_effect_var.get() or "None")
             if selected not in SCREEN_EFFECT_OPTIONS:
@@ -10762,7 +11290,14 @@ class RandomPixelGenerator:
             pass
 
     def on_close(self):
-        """Cancel an active video export, save position, and close the application."""
+        """Cancel active work, stop audio, save position, and close the application."""
+        self._stop_hear_pixels(update_status=False)
+        audio_cancel = getattr(self, "_pixel_audio_export_cancel_event", None)
+        if audio_cancel is not None:
+            audio_cancel.set()
+        audio_thread = getattr(self, "_pixel_audio_export_thread", None)
+        if audio_thread is not None and audio_thread.is_alive():
+            audio_thread.join(timeout=1.0)
         if self.active_video_export_control is not None:
             self.active_video_export_control.cancel()
         if self._position_save_after_id is not None:
@@ -10806,6 +11341,7 @@ class RandomPixelGenerator:
             return
         GRAYSCALE_MODE_ENABLED = bool(self.grayscale_var.get())
         self._remember_workspace_visual_preferences()
+        self._update_hear_pixels_controls()
         try:
             GRAYSCALE_COLOR_DEPTH = int(self.depth_var.get())
         except (TypeError, ValueError):
@@ -10980,6 +11516,55 @@ class RandomPixelGenerator:
             self._pixelated_preview_cache = None
             self._refresh_image_preview()
         self.status_var.set("Pixel probabilities reset to 25% each for width and height.")
+
+    def _on_black_pixel_percent_change(self, value=None):
+        """Snap, persist and live-update the current Random Pixel preview."""
+        try:
+            raw = self.black_pixel_percent_var.get() if value is None else float(value)
+            selected = max(0, min(50, int(round(float(raw) / 10.0) * 10)))
+            selected = normalize_black_pixel_percentage(selected)
+            self.black_pixel_percent_var.set(selected)
+            self.black_pixel_percent_label_var.set(f"{selected}%")
+            save_black_pixel_percentage(selected)
+        except (AttributeError, TypeError, ValueError, OSError, tk.TclError):
+            selected = DEFAULT_BLACK_PIXEL_PERCENT
+            if hasattr(self, "black_pixel_percent_var"):
+                self.black_pixel_percent_var.set(selected)
+            if hasattr(self, "black_pixel_percent_label_var"):
+                self.black_pixel_percent_label_var.set(f"{selected}%")
+            return
+
+        if (getattr(self, "current_image_type", None) == "random"
+                and getattr(self, "base_image", None) is not None
+                and not getattr(self, "is_generating", False)):
+            source_image = getattr(self, "_random_unmodified_base_image", None)
+            if isinstance(source_image, Image.Image):
+                try:
+                    self.base_image = apply_live_black_pixel_distribution(
+                        source_image, selected,
+                        pixel_size=getattr(self, "_random_black_pixel_block_size", 1),
+                        depth=getattr(self, "current_depth", None),
+                    )
+                    self._pixelated_preview_cache = None
+                    self._refresh_image_preview()
+                    self.status_var.set(
+                        f"Black pixel distribution updated live: {selected}%. "
+                        "The same generated pixel pattern is preserved."
+                    )
+                    return
+                except Exception as exc:
+                    self.status_var.set(f"Could not update black pixel preview: {exc}")
+                    return
+        if getattr(self, "current_image_type", None) == "random" and getattr(self, "base_image", None) is not None:
+            self.status_var.set(
+                f"Black pixel distribution set to {selected}%. "
+                "Generate a new image to enable live preview for this render."
+            )
+        else:
+            self.status_var.set(
+                f"Black pixel distribution saved at {selected}%. "
+                "It will apply to the next Random Pixel generation."
+            )
 
     def _on_pixel_width_change(self):
         """Refresh the current random image using the selected width mode."""
@@ -11574,8 +12159,9 @@ class RandomPixelGenerator:
 
     def _start_image_generation(self, image_type, fractal_type=None, fractal_view_state=None):
         if (self.is_generating or self.is_exporting_video or self.is_exporting_gif
-                or self.is_batch_generating or self.is_exporting_animation):
+                or self.is_batch_generating or self.is_exporting_animation or getattr(self, "is_exporting_audio", False)):
             return
+        self._stop_hear_pixels(update_status=False)
 
         # Each generator owns its own remembered color depth. Switch before
         # read_settings() so the worker receives the correct mode-specific value.
@@ -11647,6 +12233,10 @@ class RandomPixelGenerator:
                 bool(self.random_pixel_width_var.get())
                 if image_type == "random" and hasattr(self, "random_pixel_width_var")
                 else False,
+                normalize_black_pixel_percentage(self.black_pixel_percent_var.get())
+                if image_type == "random" and hasattr(self, "black_pixel_percent_var")
+                else DEFAULT_BLACK_PIXEL_PERCENT,
+                pixel_size if image_type == "random" else 1,
             ),
             daemon=True,
         ).start()
@@ -11662,6 +12252,8 @@ class RandomPixelGenerator:
         random_generator=DEFAULT_RANDOM_GENERATOR,
         random_seed=None,
         random_pixel_width=False,
+        black_pixel_percent=DEFAULT_BLACK_PIXEL_PERCENT,
+        pixel_size=1,
     ):
         try:
             rng = create_random_generator(random_generator, random_seed)
@@ -11752,17 +12344,21 @@ class RandomPixelGenerator:
                 render_info["render_seconds"] = render_seconds
                 render_info["backend_setup_seconds"] = backend_setup_seconds
             else:
-                image, color_count = generate_random_image(
+                image, color_count, random_source_image = generate_random_image(
                     width, height, depth,
                     custom_palette=low_bit_palette if depth <= 4 else None,
-                    rng=rng,
+                    rng=rng, black_pixel_percent=black_pixel_percent,
+                    pixel_size=pixel_size, return_source_image=True,
                 )
 
+            if image_type == "fractal":
+                random_source_image = None
             self.result_queue.put(
                 (
                     "success", image, width, height, depth, color_count,
                     image_type, fractal_type, render_info, resulting_view_state,
                     bool(image_type == "fractal" and fractal_view_state is None),
+                    random_source_image, int(pixel_size) if image_type == "random" else 1,
                 )
             )
         except Exception as exc:
@@ -11786,7 +12382,13 @@ class RandomPixelGenerator:
             (
                 _, self.base_image, width, height, depth, color_count,
                 image_type, fractal_type, render_info, fractal_view_state, new_fractal_generation,
-            ) = result
+            ) = result[:11]
+            self._random_unmodified_base_image = (
+                result[11] if image_type == "random" and len(result) > 11 else None
+            )
+            self._random_black_pixel_block_size = (
+                int(result[12]) if image_type == "random" and len(result) > 12 else 1
+            )
             selected_workspace = getattr(
                 self, "_active_generator_workspace", image_type
             )
@@ -11924,7 +12526,7 @@ class RandomPixelGenerator:
     def _export_voxel_video(self):
         """Start the shared H.264/H.265 MP4 workflow for the current 3D scene."""
         if (self.is_generating or self.is_exporting_video or self.is_exporting_gif
-                or self.is_batch_generating or self.is_exporting_animation):
+                or self.is_batch_generating or self.is_exporting_animation or getattr(self, "is_exporting_audio", False)):
             return
         scene = getattr(self, "_voxel3d_scene", None)
         if not isinstance(scene, dict):
@@ -12082,7 +12684,7 @@ class RandomPixelGenerator:
         ):
             return self._export_voxel_video()
         if (self.is_generating or self.is_exporting_video or self.is_exporting_gif
-                or self.is_batch_generating or self.is_exporting_animation):
+                or self.is_batch_generating or self.is_exporting_animation or getattr(self, "is_exporting_audio", False)):
             return
         if self.image is None:
             messagebox.showinfo(
@@ -12227,6 +12829,7 @@ class RandomPixelGenerator:
             kwargs={
                 "random_pixel_width": bool(self.random_pixel_width_var.get()) if hasattr(self, "random_pixel_width_var") else False,
                 "random_pixel_height": bool(self.random_pixel_height_var.get()) if hasattr(self, "random_pixel_height_var") else False,
+                "black_pixel_percent": normalize_black_pixel_percentage(self.black_pixel_percent_var.get()) if source_type == "random" and hasattr(self, "black_pixel_percent_var") else DEFAULT_BLACK_PIXEL_PERCENT,
             },
             daemon=True,
         ).start()
@@ -12237,7 +12840,7 @@ class RandomPixelGenerator:
             messagebox.showinfo("3D GIF export", "3D voxel GIF export is not part of this first 3D workspace build. Save the transparent PNG instead.")
             return
         if (self.is_generating or self.is_exporting_video or self.is_exporting_gif
-                or self.is_batch_generating or self.is_exporting_animation):
+                or self.is_batch_generating or self.is_exporting_animation or getattr(self, "is_exporting_audio", False)):
             return
 
         try:
@@ -12323,6 +12926,7 @@ class RandomPixelGenerator:
             kwargs={
                 "random_pixel_width": bool(self.random_pixel_width_var.get()) if hasattr(self, "random_pixel_width_var") else False,
                 "random_pixel_height": bool(self.random_pixel_height_var.get()) if hasattr(self, "random_pixel_height_var") else False,
+                "black_pixel_percent": normalize_black_pixel_percentage(self.black_pixel_percent_var.get()) if hasattr(self, "black_pixel_percent_var") else DEFAULT_BLACK_PIXEL_PERCENT,
             },
             daemon=True,
         ).start()
@@ -12334,9 +12938,11 @@ class RandomPixelGenerator:
         random_seed=None, rotation_degrees=0, rotation_direction="Clockwise",
         gif_fps=GIF_DEFAULT_FPS, screen_shape="Default",
         random_pixel_width=False, random_pixel_height=False,
+        black_pixel_percent=DEFAULT_BLACK_PIXEL_PERCENT,
     ):
         try:
             gif_fps = normalize_gif_fps(gif_fps)
+            black_pixel_percent = normalize_black_pixel_percentage(black_pixel_percent)
             def report_progress(frame_number):
                 self.gif_queue.put(("progress", frame_number))
 
@@ -12358,6 +12964,7 @@ class RandomPixelGenerator:
                 screen_shape=screen_shape,
                 random_pixel_width=random_pixel_width,
                 random_pixel_height=random_pixel_height,
+                black_pixel_percent=black_pixel_percent,
             )
             self.gif_queue.put(("success", output_path))
         except Exception as exc:
@@ -12433,8 +13040,10 @@ class RandomPixelGenerator:
         screen_shape="Default",
         random_pixel_width=False,
         random_pixel_height=False,
+        black_pixel_percent=DEFAULT_BLACK_PIXEL_PERCENT,
     ):
         try:
+            black_pixel_percent = normalize_black_pixel_percentage(black_pixel_percent)
             if cancel_control is not None:
                 cancel_control.check()
             def report_progress(frame_number):
@@ -12466,6 +13075,7 @@ class RandomPixelGenerator:
                     screen_shape=screen_shape,
                     random_pixel_width=random_pixel_width,
                     random_pixel_height=random_pixel_height,
+                    black_pixel_percent=black_pixel_percent,
                 )
             else:
                 video_info = encode_rotating_image_h264_video(
@@ -13202,7 +13812,7 @@ class RandomPixelGenerator:
     # ------------------------------------------------------------------
     def open_batch_generation_dialog(self):
         if (self.is_generating or self.is_exporting_video or self.is_exporting_gif
-                or self.is_batch_generating or self.is_exporting_animation):
+                or self.is_batch_generating or self.is_exporting_animation or getattr(self, "is_exporting_audio", False)):
             return
         window = tk.Toplevel(self.root)
         window.title("Batch Fractal Generation")
@@ -13867,7 +14477,7 @@ class RandomPixelGenerator:
         if busy is None:
             busy = any(bool(getattr(self, name, False)) for name in (
                 "is_generating", "is_exporting_video", "is_exporting_gif",
-                "is_batch_generating", "is_exporting_animation",
+                "is_batch_generating", "is_exporting_animation", "is_exporting_audio",
             ))
         if hasattr(self, "video_button"):
             self.video_button.configure(
@@ -13880,9 +14490,454 @@ class RandomPixelGenerator:
             else:
                 self.random_video_resolution_warning.grid_remove()
 
+    def _hear_pixels_is_available(self):
+        """Return whether the current 8/16/24-bit grayscale Random Pixel render supports Hear Pixels."""
+        try:
+            selected_depth = int(self.depth_var.get())
+        except (AttributeError, TypeError, ValueError, tk.TclError):
+            return False
+        return bool(
+            getattr(self, "_active_generator_workspace", "random") == "random"
+            and getattr(self, "current_image_type", None) == "random"
+            and getattr(self, "current_depth", None) in (8, 16, 24)
+            and selected_depth in (8, 16, 24)
+            and getattr(self, "current_depth", None) == selected_depth
+            and bool(self.grayscale_var.get())
+            and getattr(self, "base_image", None) is not None
+        )
+
+    def _selected_pixel_scan_rate(self):
+        """Return the currently selected pixels-per-second rate."""
+        value = self.pixel_audio_scan_rate_var.get()
+        return int(str(value).strip().lower().removesuffix("hz").strip())
+
+    def _update_hear_pixels_controls(self, busy=None):
+        """Show and enable the latched Play/Stop controls when eligible."""
+        frame = getattr(self, "hear_pixels_frame", None)
+        if frame is None:
+            return
+        if busy is None:
+            busy = self._workspace_operation_busy()
+        eligible = self._hear_pixels_is_available()
+        playing = getattr(self, "_pixel_audio_playback", None) is not None
+        if not eligible or busy:
+            if playing:
+                self._stop_hear_pixels(update_status=False)
+                playing = False
+            if not eligible:
+                frame.pack_forget()
+                return
+        if not frame.winfo_manager():
+            frame.pack(side="left", padx=(12, 0))
+        try:
+            self.hear_pixels_rate_combo.configure(
+                state="disabled" if busy or playing else "readonly"
+            )
+            self.hear_pixels_button.configure(
+                state="disabled" if busy or playing else "normal"
+            )
+            self.hear_pixels_stop_button.configure(
+                state="normal" if playing and not busy else "disabled"
+            )
+            if hasattr(self, "hear_pixels_export_button"):
+                self.hear_pixels_export_button.configure(
+                    state="disabled" if busy or playing else "normal"
+                )
+        except tk.TclError:
+            pass
+
+    def _on_hear_pixels_start(self):
+        """Start pixel playback with a normal click; it runs until Stop or EOF."""
+        if getattr(self, "_pixel_audio_playback", None) is not None:
+            return
+        if not self._hear_pixels_is_available():
+            return
+        try:
+            scan_rate = self._selected_pixel_scan_rate()
+            # Expand the generated source to RGB, then derive one 8-bit grayscale
+            # luminance value per source pixel. This also makes 16/24-bit images
+            # eligible when grayscale mode is selected: sonification uses the
+            # resulting 256 brightness levels, independent of source color depth.
+            rgb_pixels = np.asarray(
+                self.base_image.convert("RGB"), dtype=np.uint8
+            )
+            pixel_values = rgb_to_grayscale_values(rgb_pixels)
+            pcm16_pixels = grayscale_pixels_to_pcm16(pixel_values)
+            playback = PixelAudioPlayback(pcm16_pixels, scan_rate)
+            playback.start()
+            self._pixel_audio_playback = playback
+            self._update_hear_pixels_controls()
+            self.status_var.set(
+                f"Hearing pixels: {scan_rate:,} pixels/s · 48 kHz · 16-bit stereo PCM · paired L/R"
+            )
+            self._schedule_hear_pixels_poll()
+        except Exception as exc:
+            self._pixel_audio_playback = None
+            self._update_hear_pixels_controls()
+            self.status_var.set(f"Pixel audio could not start: {exc}")
+            messagebox.showerror("Hear Pixels", str(exc))
+
+    def _on_hear_pixels_stop(self):
+        """Stop playback when the separate Stop button is clicked."""
+        self._stop_hear_pixels(update_status=True)
+
+    def _open_hear_pixels_export_dialog(self):
+        """Open duration/format settings for a single-pass WAV or FLAC export."""
+        if not self._hear_pixels_is_available() or self._workspace_operation_busy():
+            return
+        try:
+            scan_rate = self._selected_pixel_scan_rate()
+            width, height = self.base_image.size
+            pixel_count = int(width) * int(height)
+            maximum_minutes = maximum_export_duration_minutes(pixel_count, scan_rate)
+        except Exception as exc:
+            messagebox.showerror("Export Audio", str(exc))
+            return
+
+        previous_minutes = getattr(self, "_pixel_audio_export_duration_minutes", None)
+        try:
+            initial_minutes = (
+                maximum_minutes if previous_minutes is None
+                else min(maximum_minutes, max(1, int(previous_minutes)))
+            )
+        except (TypeError, ValueError):
+            initial_minutes = maximum_minutes
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Export Hear Pixels Audio")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        self._pixel_audio_export_settings_dialog = dialog
+        body = ttk.Frame(dialog, padding=16)
+        body.pack(fill="both", expand=True)
+
+        ttk.Label(body, text="Export the current image as a single audio pass.").pack(anchor="w")
+        ttk.Label(
+            body,
+            text=f"Source image: {width} × {height} · Pixel rate: {scan_rate:,} pixels/s",
+        ).pack(anchor="w", pady=(4, 12))
+
+        duration_row = ttk.Frame(body)
+        duration_row.pack(fill="x", pady=3)
+        ttk.Label(duration_row, text="Duration:", width=15).pack(side="left")
+        duration_var = tk.StringVar(value=str(initial_minutes))
+        duration_spin = ttk.Spinbox(
+            duration_row, from_=1, to=maximum_minutes, increment=1,
+            textvariable=duration_var, width=9, justify="right",
+        )
+        duration_spin.pack(side="left")
+        ttk.Label(duration_row, text="min").pack(side="left", padx=(6, 0))
+
+        format_row = ttk.Frame(body)
+        format_row.pack(fill="x", pady=3)
+        ttk.Label(format_row, text="Audio format:", width=15).pack(side="left")
+        format_var = tk.StringVar(value=getattr(self, "_pixel_audio_export_format", "WAV"))
+        format_combo = ttk.Combobox(
+            format_row, textvariable=format_var, state="readonly", width=23,
+            values=("WAV · PCM 16-bit", "FLAC · PCM 16-bit"),
+        )
+        format_combo.current(0 if format_var.get().upper() != "FLAC" else 1)
+        format_combo.pack(side="left")
+
+        maximum_label = ttk.Label(
+            body, text=f"Maximum for this image and rate: {maximum_minutes} min",
+            style="StudioMuted.TLabel",
+        )
+        maximum_label.pack(anchor="w", pady=(9, 2))
+        ttk.Label(
+            body,
+            text="48 kHz · 16-bit · Stereo · No looping. Export stops at the selected duration.",
+            style="StudioMuted.TLabel",
+            wraplength=390,
+        ).pack(anchor="w", pady=(0, 12))
+
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x", pady=(4, 0))
+
+        def close_dialog():
+            try:
+                dialog.grab_release()
+            except tk.TclError:
+                pass
+            if dialog.winfo_exists():
+                dialog.destroy()
+
+        def begin_export():
+            try:
+                minutes = int(duration_var.get().strip())
+            except (AttributeError, TypeError, ValueError):
+                messagebox.showerror("Export Audio", "Enter a whole number of minutes.", parent=dialog)
+                return
+            if not 1 <= minutes <= maximum_minutes:
+                messagebox.showerror(
+                    "Export Audio",
+                    f"Choose a duration from 1 to {maximum_minutes} minutes.",
+                    parent=dialog,
+                )
+                return
+            selected_format = "FLAC" if format_var.get().upper().startswith("FLAC") else "WAV"
+            extension = ".flac" if selected_format == "FLAC" else ".wav"
+            output_path = filedialog.asksaveasfilename(
+                parent=dialog,
+                title=f"Save {selected_format} audio",
+                initialfile=f"random_pixels_audio{extension}",
+                defaultextension=extension,
+                filetypes=(
+                    ("FLAC audio", "*.flac"), ("WAV audio", "*.wav")
+                ) if selected_format == "FLAC" else (
+                    ("WAV audio", "*.wav"), ("FLAC audio", "*.flac")
+                ),
+            )
+            if not output_path:
+                return
+            requested_output_path = output_path
+            output_root, _old_extension = os.path.splitext(output_path)
+            output_path = output_root + extension
+            if (output_path != requested_output_path and os.path.exists(output_path)):
+                overwrite = messagebox.askyesno(
+                    "Overwrite existing audio",
+                    f"The selected {selected_format} file already exists:\n\n{output_path}\n\nReplace it?",
+                    parent=dialog,
+                )
+                if not overwrite:
+                    return
+            try:
+                rgb_pixels = np.asarray(self.base_image.convert("RGB"), dtype=np.uint8)
+                gray_pixels = rgb_to_grayscale_values(rgb_pixels)
+                pcm16_pixels = grayscale_pixels_to_pcm16(gray_pixels)
+                expected_frames = estimate_export_frames(
+                    pcm16_pixels.size, scan_rate, minutes
+                )
+            except Exception as exc:
+                messagebox.showerror("Export Audio", str(exc), parent=dialog)
+                return
+            self._pixel_audio_export_duration_minutes = minutes
+            self._pixel_audio_export_format = selected_format
+            close_dialog()
+            self._start_hear_pixels_audio_export(
+                pcm16_pixels, scan_rate, minutes, output_path,
+                selected_format, expected_frames,
+            )
+
+        ttk.Button(
+            buttons, text="Export", command=begin_export,
+            style="StudioPrimary.TButton",
+        ).pack(side="right", padx=(6, 0))
+        ttk.Button(
+            buttons, text="Cancel", command=close_dialog,
+            style="StudioUtility.TButton",
+        ).pack(side="right")
+        dialog.protocol("WM_DELETE_WINDOW", close_dialog)
+        dialog.bind("<Escape>", lambda _event: close_dialog())
+        dialog.update_idletasks()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - dialog.winfo_width()) // 2)
+        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - dialog.winfo_height()) // 2)
+        dialog.geometry(f"+{x}+{y}")
+        dialog.grab_set()
+        duration_spin.focus_set()
+        duration_spin.selection_range(0, "end")
+
+    def _start_hear_pixels_audio_export(
+        self, pcm16_pixels, scan_rate, duration_minutes, output_path,
+        audio_format, expected_frames,
+    ):
+        """Start a cancellable background WAV/FLAC writer."""
+        if self.is_exporting_audio:
+            return
+        self.is_exporting_audio = True
+        self._pixel_audio_export_cancel_event = threading.Event()
+        self._pixel_audio_export_progress = {"frames": 0, "total": int(expected_frames)}
+        self._pixel_audio_export_queue = queue.Queue()
+
+        progress_window = tk.Toplevel(self.root)
+        progress_window.title("Exporting Pixel Audio")
+        progress_window.transient(self.root)
+        progress_window.resizable(False, False)
+        self._pixel_audio_export_progress_window = progress_window
+        progress_body = ttk.Frame(progress_window, padding=16)
+        progress_body.pack(fill="both", expand=True)
+        progress_label = ttk.Label(
+            progress_body, text=f"Preparing {audio_format} export…", width=48
+        )
+        progress_label.pack(anchor="w", pady=(0, 8))
+        progress_bar = ttk.Progressbar(
+            progress_body, orient="horizontal", mode="determinate",
+            maximum=1000, length=390,
+        )
+        progress_bar.pack(fill="x")
+        cancel_button = ttk.Button(
+            progress_body, text="Cancel Export", style="StudioDanger.TButton",
+            command=self._cancel_hear_pixels_audio_export,
+        )
+        cancel_button.pack(anchor="e", pady=(12, 0))
+        progress_window.protocol("WM_DELETE_WINDOW", self._cancel_hear_pixels_audio_export)
+        progress_window.update_idletasks()
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - progress_window.winfo_width()) // 2)
+        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - progress_window.winfo_height()) // 2)
+        progress_window.geometry(f"+{x}+{y}")
+
+        self._pixel_audio_export_progress_widgets = (progress_label, progress_bar, cancel_button)
+        self.status_var.set(f"Preparing {audio_format} audio export ({duration_minutes} min)…")
+        self._set_action_buttons()
+
+        def report_progress(frames_written, total_frames):
+            state = self._pixel_audio_export_progress
+            if state is not None:
+                state["frames"] = int(frames_written)
+                state["total"] = int(total_frames)
+
+        def worker():
+            try:
+                result = export_pixel_audio_file(
+                    pcm16_pixels, scan_rate, duration_minutes, output_path,
+                    audio_format=audio_format,
+                    cancel_event=self._pixel_audio_export_cancel_event,
+                    progress_callback=report_progress,
+                )
+                self._pixel_audio_export_queue.put(("success", result))
+            except PixelAudioExportCancelled:
+                self._pixel_audio_export_queue.put(("cancelled", None))
+            except Exception as exc:
+                self._pixel_audio_export_queue.put(("error", f"{type(exc).__name__}: {exc}"))
+
+        self._pixel_audio_export_thread = threading.Thread(
+            target=worker, name="HearPixelsExport", daemon=True
+        )
+        self._pixel_audio_export_thread.start()
+        self._schedule_hear_pixels_audio_export_poll()
+
+    def _cancel_hear_pixels_audio_export(self):
+        """Request cancellation of the active streamed audio export."""
+        event = getattr(self, "_pixel_audio_export_cancel_event", None)
+        if event is not None:
+            event.set()
+        widgets = getattr(self, "_pixel_audio_export_progress_widgets", None)
+        if widgets:
+            try:
+                widgets[0].configure(text="Cancelling export…")
+                widgets[2].configure(state="disabled", text="Cancelling…")
+            except tk.TclError:
+                pass
+
+    def _schedule_hear_pixels_audio_export_poll(self):
+        if self._pixel_audio_export_poll_after_id is None:
+            self._pixel_audio_export_poll_after_id = self.root.after(150, self._poll_hear_pixels_audio_export)
+
+    def _poll_hear_pixels_audio_export(self):
+        self._pixel_audio_export_poll_after_id = None
+        state = self._pixel_audio_export_progress
+        widgets = getattr(self, "_pixel_audio_export_progress_widgets", None)
+        if state is not None and widgets:
+            total = max(1, int(state.get("total", 1)))
+            written = min(total, max(0, int(state.get("frames", 0))))
+            fraction = written / total
+            try:
+                widgets[1].configure(value=int(fraction * 1000))
+                widgets[0].configure(text=f"Exporting audio: {fraction * 100:.1f}%")
+            except tk.TclError:
+                pass
+        try:
+            result_kind, result = self._pixel_audio_export_queue.get_nowait()
+        except queue.Empty:
+            if self.is_exporting_audio:
+                self._schedule_hear_pixels_audio_export_poll()
+            return
+
+        self.is_exporting_audio = False
+        self._pixel_audio_export_thread = None
+        self._pixel_audio_export_cancel_event = None
+        self._pixel_audio_export_progress = None
+        self._pixel_audio_export_progress_widgets = None
+        window = self._pixel_audio_export_progress_window
+        self._pixel_audio_export_progress_window = None
+        if window is not None:
+            try:
+                window.destroy()
+            except tk.TclError:
+                pass
+        self._set_action_buttons()
+
+        if result_kind == "success":
+            actual_minutes = max(1, int(round(result["duration_minutes"])))
+            self.status_var.set(f"Audio export completed: {result['path']}")
+            messagebox.showinfo(
+                "Audio export complete",
+                f"Saved {result['format']} audio.\n\n"
+                f"Duration: {actual_minutes} min\n"
+                f"Audio: 48 kHz · 16-bit · Stereo\n"
+                f"Pixels: {result['pixels']:,}\n\n"
+                f"{result['path']}",
+            )
+        elif result_kind == "cancelled":
+            self.status_var.set("Audio export cancelled. Incomplete file removed.")
+        else:
+            self.status_var.set("Audio export failed.")
+            messagebox.showerror("Audio export failed", str(result))
+
+    def _schedule_hear_pixels_poll(self):
+        """Poll the audio callback's completion flag without touching Tk off-thread."""
+        if getattr(self, "_pixel_audio_poll_after_id", None) is None:
+            self._pixel_audio_poll_after_id = self.root.after(
+                40, self._poll_hear_pixels_playback
+            )
+
+    def _poll_hear_pixels_playback(self):
+        self._pixel_audio_poll_after_id = None
+        playback = getattr(self, "_pixel_audio_playback", None)
+        if playback is None:
+            return
+        if playback.finished_event.is_set():
+            error = playback.error
+            self._stop_hear_pixels(update_status=False)
+            if error:
+                self.status_var.set(f"Pixel audio playback failed: {error}")
+            else:
+                self.status_var.set("Pixel audio scan completed at the final image pixel.")
+            return
+        self._schedule_hear_pixels_poll()
+
+    def _stop_hear_pixels(self, update_status=False):
+        """Stop and release any active pixel-audio output stream."""
+        playback = getattr(self, "_pixel_audio_playback", None)
+        self._pixel_audio_playback = None
+        if playback is not None:
+            try:
+                playback.stop()
+            except Exception:
+                pass
+        after_id = getattr(self, "_pixel_audio_poll_after_id", None)
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except (AttributeError, tk.TclError):
+                pass
+            self._pixel_audio_poll_after_id = None
+        if hasattr(self, "hear_pixels_rate_combo"):
+            try:
+                can_play = (self._hear_pixels_is_available()
+                            and not self._workspace_operation_busy())
+                self.hear_pixels_rate_combo.configure(
+                    state="readonly" if can_play else "disabled"
+                )
+                if hasattr(self, "hear_pixels_button"):
+                    self.hear_pixels_button.configure(
+                        state="normal" if can_play else "disabled"
+                    )
+                if hasattr(self, "hear_pixels_stop_button"):
+                    self.hear_pixels_stop_button.configure(state="disabled")
+                if hasattr(self, "hear_pixels_export_button"):
+                    self.hear_pixels_export_button.configure(
+                        state="normal" if can_play and self._pixel_audio_playback is None else "disabled"
+                    )
+            except tk.TclError:
+                pass
+        if update_status and playback is not None:
+            self.status_var.set("Pixel audio playback stopped.")
+
     def _set_action_buttons(self):
         busy = (self.is_generating or self.is_exporting_video or self.is_exporting_gif
-                or self.is_batch_generating or self.is_exporting_animation)
+                or self.is_batch_generating or self.is_exporting_animation
+                or getattr(self, "is_exporting_audio", False))
         self.generate_button.configure(state="disabled" if busy else "normal")
         self.fractal_button.configure(state="disabled" if busy else "normal")
         if hasattr(self, "voxel3d_button"):
@@ -13925,9 +14980,9 @@ class RandomPixelGenerator:
                 )
         direction_state = "disabled" if busy else "readonly"
         self.rotation_direction_combo.configure(state=direction_state)
-        rotation_3d_combo = getattr(self, "rotation_3d_direction_combo", None)
-        if rotation_3d_combo is not None:
-            rotation_3d_combo.configure(state=direction_state)
+        image_rotation_reset = getattr(self, "rotation_reset_button", None)
+        if image_rotation_reset is not None:
+            image_rotation_reset.configure(state="disabled" if busy else "normal")
         rotation_3d_reset = getattr(self, "rotation_3d_reset_button", None)
         if rotation_3d_reset is not None:
             rotation_3d_reset.configure(state="disabled" if busy else "normal")
@@ -13946,13 +15001,13 @@ class RandomPixelGenerator:
             if control is not None:
                 control.configure(state="disabled" if busy else "readonly")
         for control_name in (
-            "pixel_width_check", "pixel_height_check", "pixel_probability_button"
+            "pixel_width_check", "pixel_height_check", "pixel_probability_button",
+            "black_pixel_percent_scale",
         ):
             control = getattr(self, control_name, None)
             if control is not None:
                 control.configure(state="disabled" if busy else "normal")
         self.effect_combo.configure(state="disabled" if busy else "readonly")
-        self.apply_effect_button.configure(state="disabled" if busy else "normal")
         if hasattr(self, "screen_shape_combo"):
             self.screen_shape_combo.configure(state="disabled" if busy else "readonly")
         if hasattr(self, "fractal_tools_menu_button"):
@@ -13967,6 +15022,7 @@ class RandomPixelGenerator:
             self._sync_selected_workspace_preferences()
         self._update_workspace_navigation_state()
         self._update_workspace_control_states(busy=busy)
+        self._update_hear_pixels_controls(busy=busy)
 
     def show_preview(self):
         if self.image is None:

@@ -4,13 +4,18 @@ from PyInstaller.utils.hooks import collect_dynamic_libs
 from PyInstaller.utils.hooks import collect_all
 from PyInstaller.utils.hooks import copy_metadata
 
-datas = []
+datas = [('THIRD_PARTY_NOTICES_AUDIO.txt', '.'), ('SOUNDFILE-LICENSE.txt', '.'), ('LIBSNDFILE-LICENSE.txt', '.')]
 binaries = []
-hiddenimports = ['pyopencl._cl']
+hiddenimports = ['pyopencl._cl', 'soundfile', '_soundfile_data']
 datas += collect_data_files('pyopencl')
 datas += copy_metadata('pyopencl')
+datas += copy_metadata('soundfile')
 binaries += collect_dynamic_libs('pyopencl')
 tmp_ret = collect_all('imageio_ffmpeg')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('sounddevice')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('_soundfile_data')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('ttkbootstrap')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]

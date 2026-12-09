@@ -1,81 +1,22 @@
-# RPG Studio – Random Pixel Generator & Creative Procedural Graphics Application
+# RPG Studio V1.8.39
 
-**RPG Studio (Random Pixel Generator)** is a Python-based creative application for generating procedural artwork, exploring fractals, creating animations, experimenting with 3D pixel graphics, and transforming images into sound.
+## V1.8.39 – Hear Pixels WAV/FLAC audio export (2026-12-09)
+- Added an Export Audio button beside Hear Pixels Stop.
+- Added a duration selector from 1 minute to the whole-minute single-pass maximum, recalculated from the current generated image dimensions and selected pixel scan rate.
+- Duration values and maximum feedback are displayed in minutes only. The export never loops; it stops at the selected duration or the image's final pixel, whichever comes first.
+- Added uncompressed WAV and lossless FLAC export, both stereo, 16-bit PCM at 48 kHz.
+- FLAC encoding is provided by the bundled SoundFile/libsndfile runtime, collected into the Windows one-file executable. Third-party license notices are included.
+- Exports stream in bounded blocks, show progress, support cancellation and remove incomplete temporary files. Large WAV files use RF64 when the classic RIFF size limit would be exceeded.
 
-It brings together several creative tools in one desktop application, combining randomness, mathematical structures, pixel manipulation, visual effects, and multimedia generation.
+## V1.8.38 – Live Black Pixel Distribution Preview (2026-12-09)
+- The Black Pixel Distribution slider updates the currently displayed Random Pixel image immediately while dragging.
+- The original generated random pixel source is preserved, so changing the percentage does not regenerate or scramble the image.
+- Slider changes deterministically rebuild the black mask from the same source; returning to 0% restores the unmodified image.
+- The pristine source is retained with the Random Pixel workspace and remains consistent when panning the image.
+- Existing generation, PNG/GIF/MP4 export behavior and 1-bit additive black bias are preserved.
 
-## ✨ Main Features
-
-### 🎨 Random Pixel Generator
-- Generate unique pixel-based images using configurable random distributions.
-- Independent pixel width and height settings.
-- Customizable probability distributions.
-- Black Pixel Distribution control, from 0% to 50%.
-- Multiple color depths: 1, 2, 4, 8, 16 and 24-bit.
-- Grayscale generation and custom color palettes.
-- Multiple themes, screen masks and retro-inspired visual effects.
-- Pixel doubling and resolution customization.
-
-### 🌀 Fractal Generator
-- Explore seven different fractal families.
-- Multiple visual themes and color configurations.
-- Adjustable fractal rendering parameters.
-- Interactive fractal exploration.
-- Generate mathematical structures with intricate visual patterns.
-
-### 🎬 Fractal Animation Studio
-- Create animated fractal sequences.
-- Customize animation parameters and rendering settings.
-- Export animated creations as video.
-
-### 🧊 3D Pixel Generation
-- Generate three-dimensional pixel objects.
-- Independent X, Y and Z rotation controls.
-- Interactive rotation and orientation.
-- Customizable rendering and video export settings.
-
-### 🎧 Hear Pixels – Image-to-Audio Conversion
-An experimental feature that transforms grayscale pixel values into stereo audio.
-
-- 48 kHz audio output.
-- 16-bit PCM stereo.
-- Alternating pixel-to-channel mapping.
-- Eight selectable pixel scan rates, from 110 to 14,080 pixels per second.
-- Support for 8-bit, 16-bit and 24-bit grayscale images.
-- WAV and lossless FLAC audio export.
-- Configurable export duration based on image resolution and scan rate.
-
-### 📦 Export Capabilities
-- PNG image export.
-- GIF animation export.
-- H.264 and H.265 video export.
-- WAV audio export.
-- FLAC lossless audio export.
-
-### ⚡ Performance and Technology
-- Python desktop application.
-- CPU and GPU rendering options.
-- Numba acceleration.
-- OpenCL GPU acceleration.
-- NVIDIA NVENC support where available.
-- FFmpeg-based video encoding.
-- Background processing for selected operations.
-
-## 🖥️ Platform
-
-Designed primarily for Windows desktop systems.
-
-## 🎯 Project Philosophy
-
-RPG Studio is a creative playground for people who enjoy experimenting with digital images, mathematical patterns, randomness, sound and computer-generated art.
-
-It is not intended to be a conventional image editor. Instead, it provides unusual tools and combinations of features that encourage exploration and unexpected results.
-
-**Generate. Explore. Experiment. Create.**
-
-### Links
-- GitHub: https://github.com/KastriotH/pixel-generator
-- itch.io: https://kastrioth.itch.io/creative-procedural-graphics-application
-
-<img width="2321" height="1281" alt="{E20CADE0-1076-455C-9F5E-ACF70472EC03}" src="https://github.com/user-attachments/assets/bb30dfe9-25eb-4a7c-aa18-31ed0cc8acca" />
-
+## V1.8.37 – Additive black bias for 1-bit mode (2026-12-09)
+- Corrected Black Pixel Distribution in 1-bit mode: the native random 50:50 black/white distribution is preserved, and the selected percentage adds further black pixels instead of replacing the base distribution.
+- Expected black shares are approximately 50%, 55%, 60%, 65%, 70% and 75% for settings 0%, 10%, 20%, 30%, 40% and 50%, respectively.
+- Applied consistently to still-image generation and random video/GIF frame generation.
+- Higher color depths retain their existing behavior, where the selected percentage is the target black share.
