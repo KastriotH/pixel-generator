@@ -1,3 +1,18 @@
+## V1.8.47 – Live audio source refresh and Pixel Doubling separation (2026-12-10)
+
+- Pixel Doubling is visual-only for Hear Pixels. Its slider no longer rebuilds or changes the audio source.
+- Hear Pixels still responds to random pixel width/height toggles and their probability sliders.
+- Black Pixel Distribution now replaces the active PCM source immediately after the image data changes and before the visual preview redraw.
+- The audio callback reads the replacement buffer atomically while preserving the current playback position.
+- Status feedback distinguishes a successful in-playback audio refresh from a failed refresh.
+
+## V1.8.45 – Live Hear Pixels audio seeking (2026-12-10)
+- Added an audio-position slider immediately after Export Audio, with elapsed/total time display.
+- Dragging the slider seeks the active 48 kHz stereo stream continuously without stopping playback.
+- The selected position is retained as the next playback start point.
+- Playback progress updates the slider when the user is not actively dragging it.
+- Scan-rate changes preserve the same source-pixel location, and the playback cursor is protected by a lock shared with the audio callback.
+
 ## V1.8.44 – Consistent sphere-voxel brightness across sizes (2026-12-09)
 
 The darker appearance when changing sphere voxels from size 3 to size 4 was caused by a renderer threshold, not a change in the stored palette. Small projected spheres were drawn flat, while larger spheres activated a heavy dark rim (38% brightness) and strong highlight (128%), making the same palette appear much darker. The sphere rim and highlight are now subtle (98% and 110%), preserving the rounded appearance while keeping the perceived colour brightness consistent across voxel-size changes. The Numba and Pillow rasterizers use the same shading constants.
@@ -67,6 +82,20 @@ Voxel generation now uses a dynamic render budget based on the square root of ou
 Sphere voxel rendering now uses a Numba-compiled RGBA rasterizer for all sizes. The compiled kernel keeps painter ordering, one-pixel coverage for sub-pixel voxels, the shaded circular body, dark rim and upper-left highlight while avoiding per-voxel Pillow ellipse/highlight draw calls during rotation. Pillow remains the fallback when Numba is unavailable or cannot compile. A warmed 640×480 development benchmark measured 9.06 ms for 80,000 size-1 Sphere voxels, 2.98 ms for 20,000 size-4 voxels, and 1.79 ms for 5,000 size-16 voxels, compared with the previous Pillow path at 191.24 ms, 93.42 ms, and 23.17 ms respectively. These measurements were made in the development environment, not on the user’s RTX 3070 Ti.
 
 # RPG Studio – Redesign Notes
+
+## V1.8.49 – Black Pixel Distribution Label Cleanup (2026-12-10)
+
+- Removed the red 0% and 50% endpoint captions below both Black Pixel Distribution sliders. Sliders, tick marks and live percentage readouts are unchanged.
+- Added regression coverage confirming the captions are absent in both workspace layouts.
+
+## V1.8.48 – Live Pixel Rate Control and Extended Rates (2026-12-10)
+
+- The Pixel rate selector remains interactive while Hear Pixels is playing.
+- A rate change is synchronized with the audio callback and takes effect on the next callback block without stopping or reopening the output stream.
+- The cursor converts its output-frame position to a fractional source-pixel location and back to the new rate, preserving the same content location.
+- Added 55 Hz and 28,160 Hz choices; the existing rates remain available.
+- The audio-position slider, total duration and export duration limits reflect the newly selected rate.
+- Regression tests cover the real playback callback, active rate changes, source-position preservation and enabled UI state.
 
 ## V1.8.17 – Fresh random 3D scene per video frame
 

@@ -25,9 +25,11 @@ from numba import njit, prange
 from PIL import GifImagePlugin, Image, ImageColor, ImageDraw, ImageEnhance, ImageFilter, ImageOps, ImageTk
 from random_generators import DEFAULT_RANDOM_GENERATOR, create_random_generator
 from pixel_audio import (
+    AUDIO_SAMPLE_RATE,
     DEFAULT_PIXEL_SCAN_RATE,
     PIXEL_SCAN_RATE_OPTIONS,
     PixelAudioPlayback,
+    normalize_pixel_scan_rate,
     grayscale_pixels_to_pcm16,
     rgb_to_grayscale_values,
 )
@@ -8149,6 +8151,12 @@ class RandomPixelGenerator:
         self.pixel_audio_scan_rate_var = tk.StringVar(
             value=f"{DEFAULT_PIXEL_SCAN_RATE} Hz"
         )
+        self.pixel_audio_position_var = tk.DoubleVar(value=0.0)
+        self.pixel_audio_position_display_var = tk.StringVar(value="0:00 / 0:00")
+        self._pixel_audio_position_dragging = False
+        self._pixel_audio_position_syncing = False
+        self._pixel_audio_position_source_signature = None
+        self._pixel_audio_last_rate = DEFAULT_PIXEL_SCAN_RATE
         self._pixel_audio_playback = None
         self._pixel_audio_poll_after_id = None
         self._pixel_audio_export_queue = queue.Queue()
@@ -8510,11 +8518,6 @@ class RandomPixelGenerator:
             command=self._on_black_pixel_percent_change,
         )
         self.black_pixel_percent_scale.pack(fill="x", pady=(0, 1))
-        ttk.Label(
-            self.black_pixel_distribution_frame,
-            text="0%                                      50%",
-            style="StudioCardMuted.TLabel",
-        ).pack(fill="x")
         self.black_pixel_distribution_frame.pack(fill="x", pady=(1, 0))
 
         appearance_card = ttk.LabelFrame(
@@ -8647,11 +8650,6 @@ class RandomPixelGenerator:
             command=self._on_black_pixel_percent_change,
         )
         self.voxel_black_pixel_percent_scale.pack(fill="x", pady=(0, 1))
-        ttk.Label(
-            self.voxel_black_pixel_distribution_frame,
-            text="0%                                      50%",
-            style="StudioCardMuted.TLabel",
-        ).pack(fill="x")
         self.voxel_black_pixel_distribution_frame.pack(fill="x", pady=(1, 8))
         ttk.Label(
             self.voxel3d_controls_frame, text="3D compute backend",
@@ -8774,6 +8772,9 @@ class RandomPixelGenerator:
             state="readonly",
         )
         self.hear_pixels_rate_combo.pack(side="left", padx=(0, 6))
+        self.hear_pixels_rate_combo.bind(
+            "<<ComboboxSelected>>", self._on_hear_pixels_rate_changed
+        )
         self.hear_pixels_button = ttk.Button(
             self.hear_pixels_frame,
             text="Hear Pixels",
@@ -8799,7 +8800,33 @@ class RandomPixelGenerator:
             state="disabled",
             takefocus=True,
         )
-        self.hear_pixels_export_button.pack(side="left")
+        self.hear_pixels_export_button.pack(side="left", padx=(0, 5))
+        ttk.Label(self.hear_pixels_frame, text="Position:").pack(
+            side="left", padx=(2, 4)
+        )
+        self.hear_pixels_position_scale = ttk.Scale(
+            self.hear_pixels_frame,
+            variable=self.pixel_audio_position_var,
+            from_=0.0,
+            to=1.0,
+            orient="horizontal",
+            length=175,
+            command=self._on_hear_pixels_position_changed,
+        )
+        self.hear_pixels_position_scale.pack(side="left", padx=(0, 4))
+        self.hear_pixels_position_scale.bind(
+            "<ButtonPress-1>", self._on_hear_pixels_position_drag_start
+        )
+        self.hear_pixels_position_scale.bind(
+            "<ButtonRelease-1>", self._on_hear_pixels_position_drag_end
+        )
+        self.hear_pixels_position_label = ttk.Label(
+            self.hear_pixels_frame,
+            textvariable=self.pixel_audio_position_display_var,
+            width=21,
+            anchor="w",
+        )
+        self.hear_pixels_position_label.pack(side="left", padx=(0, 2))
         self.hear_pixels_frame.pack_forget()
         self.cancel_video_button.pack_forget()
         self.voxel3d_button.pack_forget()
@@ -9333,7 +9360,7 @@ class RandomPixelGenerator:
         )
         self.about_menu = tk.Menu(self.root, tearoff=0)
         self._native_theme_menus.append(self.about_menu)
-        self.about_menu.add_command(label="RPG Studio V1.8.44", command=self.show_about)
+        self.about_menu.add_command(label="RPG Studio V1.8.49", command=self.show_about)
         self.about_menu_button = ttk.Menubutton(
             self.menu_bar, text="About", menu=self.about_menu
         )
@@ -9477,7 +9504,7 @@ class RandomPixelGenerator:
 
         ttk.Label(
             content,
-            text="RPG Studio V1.8.44",
+            text="RPG Studio V1.8.49",
             font=("Segoe UI", 11, "bold"),
         ).pack(anchor="center", pady=(0, 10))
 
@@ -10851,13 +10878,15 @@ class RandomPixelGenerator:
                 )
 
     def _on_pixel_size_change(self, value=None):
-        """Update the label and live preview as the pixel-size slider moves."""
+        """Update the label and visual preview; pixel doubling does not affect Hear Pixels."""
         if value is not None:
             self.pixel_size_var.set(max(1, min(32, int(float(value)))))
         pixel_size = int(self.pixel_size_var.get())
         self.pixel_size_label_var.set(f"{pixel_size}×{pixel_size}")
         self._remember_workspace_visual_preferences()
         self._refresh_image_preview()
+        # Pixel doubling is strictly a visual/export presentation control.
+        # Hear Pixels scans the logical source pixels and is not refreshed here.
         # The random-video 1x1 resolution restriction changes immediately
         # with the slider; fractal exports are deliberately unaffected.
         self._update_random_video_resolution_restriction_ui()
@@ -11533,6 +11562,7 @@ class RandomPixelGenerator:
             self.status_var.set(f"Could not save pixel probabilities: {exc}")
         if getattr(self, "current_image_type", None) == "random" and self.base_image is not None:
             self._pixelated_preview_cache = None
+            getattr(self, "_refresh_hear_pixels_audio_source", lambda: False)()
             self._refresh_image_preview()
         self.status_var.set(
             "Pixel probabilities updated — "
@@ -11556,6 +11586,7 @@ class RandomPixelGenerator:
             self.status_var.set(f"Could not save pixel probabilities: {exc}")
         if getattr(self, "current_image_type", None) == "random" and self.base_image is not None:
             self._pixelated_preview_cache = None
+            getattr(self, "_refresh_hear_pixels_audio_source", lambda: False)()
             self._refresh_image_preview()
         self.status_var.set("Pixel probabilities reset to 25% each for width and height.")
 
@@ -11632,11 +11663,35 @@ class RandomPixelGenerator:
                     )
                     self._random_black_pixel_percent_applied = selected
                     self._pixelated_preview_cache = None
-                    self._refresh_image_preview()
-                    self.status_var.set(
-                        f"Black pixel distribution updated live: {selected}%. "
-                        "The same generated pixel pattern is preserved."
+                    # Update the active PCM source immediately after replacing
+                    # base_image. Do this before the potentially expensive
+                    # visual preview render so playback adopts the new samples
+                    # at the next audio callback boundary.
+                    playback = getattr(self, "_pixel_audio_playback", None)
+                    playback_finished = getattr(playback, "finished_event", None)
+                    audio_was_playing = (
+                        playback is not None
+                        and (playback_finished is None or not playback_finished.is_set())
                     )
+                    audio_updated = getattr(
+                        self, "_refresh_hear_pixels_audio_source", lambda: False
+                    )()
+                    self._refresh_image_preview()
+                    if audio_was_playing and not audio_updated:
+                        self.status_var.set(
+                            f"Black pixel distribution updated to {selected}%, but the active "
+                            "audio stream did not accept the refresh. Stop and restart playback."
+                        )
+                    elif audio_was_playing:
+                        self.status_var.set(
+                            f"Black pixel distribution updated live: {selected}%. "
+                            "The active audio stream now uses the updated pixels."
+                        )
+                    else:
+                        self.status_var.set(
+                            f"Black pixel distribution updated live: {selected}%. "
+                            "The same generated pixel pattern is preserved."
+                        )
                     return
                 except Exception as exc:
                     self.status_var.set(f"Could not update black pixel preview: {exc}")
@@ -11676,15 +11731,17 @@ class RandomPixelGenerator:
             )
 
     def _on_pixel_width_change(self):
-        """Refresh the current random image using the selected width mode."""
+        """Refresh the current random image and active audio using width mode."""
         if getattr(self, "current_image_type", None) == "random":
+            getattr(self, "_refresh_hear_pixels_audio_source", lambda: False)()
             self._refresh_image_preview()
             state = "enabled (random 1–4 pixel widths)" if self.random_pixel_width_var.get() else "disabled (uniform widths)"
             self.status_var.set(f"Pixel width {state}.")
 
     def _on_pixel_height_change(self):
-        """Refresh the current random image using the selected height mode."""
+        """Refresh the current random image and active audio using height mode."""
         if getattr(self, "current_image_type", None) == "random":
+            getattr(self, "_refresh_hear_pixels_audio_source", lambda: False)()
             self._refresh_image_preview()
             state = "enabled (random 1–4 pixel heights)" if self.random_pixel_height_var.get() else "disabled (uniform heights)"
             self.status_var.set(f"Pixel height {state}.")
@@ -14636,9 +14693,161 @@ class RandomPixelGenerator:
         )
 
     def _selected_pixel_scan_rate(self):
-        """Return the currently selected pixels-per-second rate."""
+        """Return the currently selected, validated pixels-per-second rate."""
         value = self.pixel_audio_scan_rate_var.get()
-        return int(str(value).strip().lower().removesuffix("hz").strip())
+        return normalize_pixel_scan_rate(value)
+
+    @staticmethod
+    def _format_pixel_audio_time(seconds):
+        """Format a short or long audio timeline position compactly."""
+        value = max(0.0, float(seconds))
+        if value < 60.0:
+            return f"{value:.1f}s"
+        total = int(value)
+        hours, remainder = divmod(total, 3600)
+        minutes, secs = divmod(remainder, 60)
+        return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+    def _hear_pixels_duration_seconds(self):
+        """Return the exact rounded 48 kHz stream duration for the current image."""
+        image = getattr(self, "base_image", None)
+        if image is None:
+            return 0.0
+        width, height = image.size
+        pixel_count = max(0, int(width) * int(height))
+        rate = self._selected_pixel_scan_rate()
+        output_frames = (pixel_count * AUDIO_SAMPLE_RATE + rate - 1) // rate
+        return output_frames / float(AUDIO_SAMPLE_RATE)
+
+    def _update_hear_pixels_position_controls(self, eligible=None, busy=False):
+        """Refresh the seek range/label while preserving a chosen pixel position."""
+        scale = getattr(self, "hear_pixels_position_scale", None)
+        if scale is None:
+            return
+        image = getattr(self, "base_image", None)
+        try:
+            width, height = image.size if image is not None else (0, 0)
+            rate = self._selected_pixel_scan_rate()
+            pixel_count = max(0, int(width) * int(height))
+            output_frames = (pixel_count * AUDIO_SAMPLE_RATE + rate - 1) // rate
+            duration = output_frames / float(AUDIO_SAMPLE_RATE)
+        except (AttributeError, TypeError, ValueError, tk.TclError):
+            pixel_count, duration = 0, 0.0
+            rate = getattr(self, "_pixel_audio_last_rate", DEFAULT_PIXEL_SCAN_RATE)
+
+        signature = (id(image) if image is not None else None, pixel_count)
+        if signature != getattr(self, "_pixel_audio_position_source_signature", None):
+            self._pixel_audio_position_source_signature = signature
+            self._pixel_audio_position_dragging = False
+            self._pixel_audio_position_syncing = True
+            try:
+                self.pixel_audio_position_var.set(0.0)
+            finally:
+                self._pixel_audio_position_syncing = False
+
+        try:
+            current = float(self.pixel_audio_position_var.get())
+        except (AttributeError, TypeError, ValueError, tk.TclError):
+            current = 0.0
+        current = min(max(0.0, current), duration)
+        self._pixel_audio_position_syncing = True
+        try:
+            scale.configure(from_=0.0, to=max(duration, 0.001))
+            self.pixel_audio_position_var.set(current)
+            self.pixel_audio_position_display_var.set(
+                f"{self._format_pixel_audio_time(current)} / "
+                f"{self._format_pixel_audio_time(duration)}"
+            )
+            if eligible is None:
+                eligible = self._hear_pixels_is_available()
+            scale.configure(state="normal" if eligible and not busy else "disabled")
+        except (AttributeError, tk.TclError):
+            pass
+        finally:
+            self._pixel_audio_position_syncing = False
+
+    def _on_hear_pixels_rate_changed(self, _event=None):
+        """Apply a selected pixel rate immediately, even during playback."""
+        try:
+            old_rate = max(
+                1, int(getattr(self, "_pixel_audio_last_rate", DEFAULT_PIXEL_SCAN_RATE))
+            )
+            new_rate = self._selected_pixel_scan_rate()
+            playback = getattr(self, "_pixel_audio_playback", None)
+            new_seconds = None
+            if playback is not None and not playback.finished_event.is_set():
+                # The cursor converts its current sample position to the
+                # equivalent source-pixel location under a shared lock. Its
+                # next callback uses the new rate without reopening the stream.
+                new_seconds = playback.set_scan_rate(new_rate)
+
+            if new_seconds is None:
+                old_seconds = float(self.pixel_audio_position_var.get())
+                source_pixel = old_seconds * old_rate
+                new_seconds = source_pixel / float(new_rate)
+
+            self._pixel_audio_last_rate = new_rate
+            self._pixel_audio_position_syncing = True
+            try:
+                self.pixel_audio_position_var.set(new_seconds)
+            finally:
+                self._pixel_audio_position_syncing = False
+            self._update_hear_pixels_position_controls()
+            if playback is not None and not playback.finished_event.is_set():
+                self.status_var.set(
+                    f"Hearing pixels: {new_rate:,} pixels/s · 48 kHz · "
+                    "16-bit stereo PCM · paired L/R"
+                )
+        except (AttributeError, TypeError, ValueError, tk.TclError) as exc:
+            try:
+                self.status_var.set(f"Could not change live pixel rate: {exc}")
+            except (AttributeError, tk.TclError):
+                pass
+
+    def _on_hear_pixels_position_changed(self, value=None):
+        """Seek continuously as the user drags the audio position slider."""
+        if getattr(self, "_pixel_audio_position_syncing", False):
+            return
+        try:
+            seconds = float(value if value not in (None, "") else self.pixel_audio_position_var.get())
+            if not np.isfinite(seconds):
+                return
+            playback = getattr(self, "_pixel_audio_playback", None)
+            if playback is not None and not playback.finished_event.is_set():
+                seconds = playback.seek_seconds(seconds)
+            self.pixel_audio_position_var.set(max(0.0, seconds))
+            image = getattr(self, "base_image", None)
+            duration = self._hear_pixels_duration_seconds() if image is not None else 0.0
+            self.pixel_audio_position_display_var.set(
+                f"{self._format_pixel_audio_time(seconds)} / "
+                f"{self._format_pixel_audio_time(duration)}"
+            )
+        except (AttributeError, TypeError, ValueError, tk.TclError):
+            pass
+
+    def _on_hear_pixels_position_drag_start(self, _event=None):
+        self._pixel_audio_position_dragging = True
+
+    def _on_hear_pixels_position_drag_end(self, _event=None):
+        self._pixel_audio_position_dragging = False
+
+    def _sync_hear_pixels_position_from_playback(self, playback):
+        """Reflect callback progress without fighting the user's active drag."""
+        if playback is None or getattr(self, "_pixel_audio_position_dragging", False):
+            return
+        position = playback.position_seconds
+        self._pixel_audio_position_syncing = True
+        try:
+            self.pixel_audio_position_var.set(position)
+            duration = playback.duration_seconds
+            self.pixel_audio_position_display_var.set(
+                f"{self._format_pixel_audio_time(position)} / "
+                f"{self._format_pixel_audio_time(duration)}"
+            )
+        except (AttributeError, TypeError, ValueError, tk.TclError):
+            pass
+        finally:
+            self._pixel_audio_position_syncing = False
 
     def _update_hear_pixels_controls(self, busy=None):
         """Show and enable the latched Play/Stop controls when eligible."""
@@ -14649,6 +14858,7 @@ class RandomPixelGenerator:
             busy = self._workspace_operation_busy()
         eligible = self._hear_pixels_is_available()
         playing = getattr(self, "_pixel_audio_playback", None) is not None
+        self._update_hear_pixels_position_controls(eligible=eligible, busy=busy)
         if not eligible or busy:
             if playing:
                 self._stop_hear_pixels(update_status=False)
@@ -14659,8 +14869,10 @@ class RandomPixelGenerator:
         if not frame.winfo_manager():
             frame.pack(side="left", padx=(12, 0))
         try:
+            # Scan rate is intentionally adjustable while audio is playing;
+            # the active cursor applies it safely at the next callback boundary.
             self.hear_pixels_rate_combo.configure(
-                state="disabled" if busy or playing else "readonly"
+                state="disabled" if busy else "readonly"
             )
             self.hear_pixels_button.configure(
                 state="disabled" if busy or playing else "normal"
@@ -14675,6 +14887,74 @@ class RandomPixelGenerator:
         except tk.TclError:
             pass
 
+    def _build_hear_pixels_pcm16(self):
+        """Build the current audible pixel stream, including live pixel geometry."""
+        image = getattr(self, "base_image", None)
+        if image is None:
+            raise ValueError("Generate a Random Pixel image before playing audio.")
+
+        # Hear Pixels follows the current pixel-processing controls. Applying
+        # the same deterministic width/height maps used by the preview means
+        # those controls can alter the sound without regenerating the source.
+        width_var = getattr(self, "random_pixel_width_var", None)
+        height_var = getattr(self, "random_pixel_height_var", None)
+        random_width = (
+            getattr(self, "current_image_type", None) == "random"
+            and bool(width_var.get()) if width_var is not None else False
+        )
+        random_height = (
+            getattr(self, "current_image_type", None) == "random"
+            and bool(height_var.get()) if height_var is not None else False
+        )
+        # Pixel doubling is deliberately excluded from audio sonification.
+        # The audio timeline scans source pixels at their native resolution;
+        # only the independent random width/height geometry options may alter
+        # the sequence. This keeps the Pixel Doubling slider purely visual.
+        if random_width or random_height:
+            image = pixelate_image(
+                image,
+                pixel_size=1,
+                bilinear=False,
+                random_pixel_width=random_width,
+                random_width_seed=getattr(self, "_pixel_width_seed", None),
+                random_pixel_height=random_height,
+                random_height_seed=getattr(self, "_pixel_height_seed", None),
+            )
+
+        rgb_pixels = np.asarray(image.convert("RGB"), dtype=np.uint8)
+        pixel_values = rgb_to_grayscale_values(rgb_pixels)
+        return grayscale_pixels_to_pcm16(pixel_values)
+
+    def _refresh_hear_pixels_audio_source(self):
+        """Apply live image-control changes to the active audio stream in place."""
+        playback = getattr(self, "_pixel_audio_playback", None)
+        if playback is None or playback.finished_event.is_set():
+            return False
+        if not self._hear_pixels_is_available():
+            return False
+        try:
+            pcm16_pixels = self._build_hear_pixels_pcm16()
+            # Building the new PCM source can take long enough for playback to
+            # finish or be stopped. Never update a stale playback instance.
+            if (getattr(self, "_pixel_audio_playback", None) is not playback
+                    or playback.finished_event.is_set()):
+                return False
+            updated = playback.replace_pixel_samples(pcm16_pixels)
+            if not updated:
+                return False
+            self._pixel_audio_source_revision = int(
+                getattr(self, "_pixel_audio_source_revision", 0)
+            ) + 1
+            # Do not seek or reopen the stream: the audio callback adopts
+            # the new source data at its next block boundary.
+            return True
+        except Exception as exc:
+            try:
+                self.status_var.set(f"Could not update live pixel audio: {exc}")
+            except (AttributeError, tk.TclError):
+                pass
+            return False
+
     def _on_hear_pixels_start(self):
         """Start pixel playback with a normal click; it runs until Stop or EOF."""
         if getattr(self, "_pixel_audio_playback", None) is not None:
@@ -14683,18 +14963,19 @@ class RandomPixelGenerator:
             return
         try:
             scan_rate = self._selected_pixel_scan_rate()
-            # Expand the generated source to RGB, then derive one 8-bit grayscale
-            # luminance value per source pixel. This also makes 16/24-bit images
-            # eligible when grayscale mode is selected: sonification uses the
-            # resulting 256 brightness levels, independent of source color depth.
-            rgb_pixels = np.asarray(
-                self.base_image.convert("RGB"), dtype=np.uint8
-            )
-            pixel_values = rgb_to_grayscale_values(rgb_pixels)
-            pcm16_pixels = grayscale_pixels_to_pcm16(pixel_values)
+            # Use the current image processing state, including black-pixel
+            # distribution and optional random 1–4 width/height dimensions.
+            pcm16_pixels = self._build_hear_pixels_pcm16()
             playback = PixelAudioPlayback(pcm16_pixels, scan_rate)
+            start_seconds = max(0.0, float(self.pixel_audio_position_var.get()))
+            if start_seconds >= playback.duration_seconds:
+                start_seconds = 0.0
+            playback.seek_seconds(start_seconds)
             playback.start()
+            self._pixel_audio_last_rate = scan_rate
             self._pixel_audio_playback = playback
+            self.pixel_audio_position_var.set(start_seconds)
+            self._on_hear_pixels_position_changed(start_seconds)
             self._update_hear_pixels_controls()
             self.status_var.set(
                 f"Hearing pixels: {scan_rate:,} pixels/s · 48 kHz · 16-bit stereo PCM · paired L/R"
@@ -15015,6 +15296,7 @@ class RandomPixelGenerator:
         playback = getattr(self, "_pixel_audio_playback", None)
         if playback is None:
             return
+        self._sync_hear_pixels_position_from_playback(playback)
         if playback.finished_event.is_set():
             error = playback.error
             self._stop_hear_pixels(update_status=False)
@@ -15030,6 +15312,7 @@ class RandomPixelGenerator:
         playback = getattr(self, "_pixel_audio_playback", None)
         self._pixel_audio_playback = None
         if playback is not None:
+            self._sync_hear_pixels_position_from_playback(playback)
             try:
                 playback.stop()
             except Exception:
@@ -15057,6 +15340,10 @@ class RandomPixelGenerator:
                 if hasattr(self, "hear_pixels_export_button"):
                     self.hear_pixels_export_button.configure(
                         state="normal" if can_play and self._pixel_audio_playback is None else "disabled"
+                    )
+                if hasattr(self, "hear_pixels_position_scale"):
+                    self.hear_pixels_position_scale.configure(
+                        state="normal" if can_play else "disabled"
                     )
             except tk.TclError:
                 pass
